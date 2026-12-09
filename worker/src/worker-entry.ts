@@ -1,0 +1,326 @@
+import { AdminAuthError, extractBearerToken, verifyAdminToken } from './auth/admin-auth';
+import { CoordinatorError, GameCoordinator } from './durable-objects/game-coordinator';
+import { GameRoom, GameRoomError } from './durable-objects/game-room';
+import type { WorkerEnv } from './env';
+import { SafeIdSchema } from './protocol/http-schemas';
+
+export { GameCoordinator, GameRoom };
+
+export const MAX_PUBLIC_HTTP_BODY_BYTES = 16 * 1024; // 16 KB for join/reconnect
+export const MAX_ADMIN_HTTP_BODY_BYTES = 512 * 1024; // 512 KB for createMatch with up to 500 questions
+
+const textEncoder = new TextEncoder();
+
+function jsonResponse(body: unknown, status = 200): Response {
+  return Response.json(body, {
+    status,
+    headers: {
+      'Cache-Control': 'no-store',
+    },
+  });
+}
+
+function errorResponse(code: string, message: string, status: number): Response {
+  return jsonResponse({ error: { code, message } }, status);
+}
+
+async function parseBoundedJsonBody(
+  request: Request,
+  maxBytes = MAX_PUBLIC_HTTP_BODY_BYTES,
+): Promise<unknown> {
+  const contentLength = request.headers.get('Content-Length');
+  if (contentLength !== null) {
+    const parsedLen = Number(contentLength);
+    if (Number.isFinite(parsedLen) && parsedLen > maxBytes) {
+      throw new GameRoomError(
+        'PAYLOAD_TOO_LARGE',
+        `Request body exceeds ${maxBytes} byte limit`,
+        413,
+      );
+    }
+  }
+
+  let rawText: string;
+  try {
+    rawText = await request.text();
+  } catch {
+    throw new GameRoomError('INVALID_JSON', 'Failed to read request body', 400);
+  }
+
+  if (textEncoder.encode(rawText).byteLength > maxBytes) {
+    throw new GameRoomError(
+      'PAYLOAD_TOO_LARGE',
+      `Request body exceeds ${maxBytes} byte limit`,
+      413,
+    );
+  }
+
+  try {
+    return JSON.parse(rawText);
+  } catch {
+    throw new GameRoomError('INVALID_JSON', 'Request body must be valid JSON', 400);
+  }
+}
+
+function getClientIpKey(request: Request): string {
+  const cfIp = request.headers.get('CF-Connecting-IP')?.trim();
+  if (cfIp) {
+    return cfIp;
+  }
+  const forwarded = request.headers.get('X-Forwarded-For')?.split(',')[0]?.trim();
+  if (forwarded) {
+    return forwarded;
+  }
+  return 'anonymous';
+}
+
+function validateWebSocketOrigin(request: Request, env: WorkerEnv): void {
+  const origin = request.headers.get('Origin')?.trim();
+  if (!origin) {
+    return;
+  }
+
+  const allowedRaw = env.ALLOWED_ORIGINS?.trim() ?? '';
+  const allowedOrigins = new Set(
+    allowedRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+  );
+
+  if (allowedOrigins.size === 0) {
+    if (env.NIMBUS_ENV === 'production') {
+      throw new GameRoomError(
+        'ORIGIN_NOT_ALLOWED',
+        'WebSocket Origin rejected: ALLOWED_ORIGINS not configured',
+        403,
+      );
+    }
+    return;
+  }
+
+  if (!allowedOrigins.has(origin)) {
+    throw new GameRoomError(
+      'ORIGIN_NOT_ALLOWED',
+      `WebSocket Origin "${origin}" is not in ALLOWED_ORIGINS`,
+      403,
+    );
+  }
+}
+
+async function requireAdmin(request: Request, env: WorkerEnv): Promise<string> {
+  const token = extractBearerToken(request);
+  const principal = await verifyAdminToken({
+    token,
+    secret: env.ADMIN_AUTH_SECRET,
+  });
+  return principal.adminId;
+}
+
+function getCoordinatorStub(env: WorkerEnv): DurableObjectStub<GameCoordinator> {
+  const ns = env.GAME_COORDINATOR as unknown as DurableObjectNamespace<GameCoordinator>;
+  return ns.getByName('global');
+}
+
+function getRoomStub(env: WorkerEnv, matchId: string): DurableObjectStub<GameRoom> {
+  const ns = env.GAME_ROOM as unknown as DurableObjectNamespace<GameRoom>;
+  return ns.getByName(matchId);
+}
+
+function mapError(err: unknown): Response {
+  if (err instanceof AdminAuthError) {
+    return errorResponse(err.code, err.message, err.statusCode);
+  }
+  if (err instanceof CoordinatorError || err instanceof GameRoomError) {
+    const cleanMsg = err.message.replace(/^\[[A-Z0-9_]+:\d{3}\]\s*/, '');
+    return errorResponse(err.code, cleanMsg, err.statusCode);
+  }
+  const msg = err instanceof Error ? err.message : 'Internal server error';
+  const rpcMatch = /^\[([A-Z0-9_]+):(\d{3})\]\s*(.*)$/.exec(msg);
+  if (rpcMatch) {
+    return errorResponse(rpcMatch[1], rpcMatch[3], Number(rpcMatch[2]));
+  }
+  console.error(JSON.stringify({ level: 'error', event: 'worker.unhandled_error', message: msg }));
+  return errorResponse('INTERNAL_ERROR', 'Internal server error', 500);
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    try {
+      const url = new URL(request.url);
+      const path = url.pathname;
+
+      if (request.method === 'GET' && path === '/health') {
+        return jsonResponse({
+          ok: true,
+          service: 'nimbus-realtime-worker',
+          environment: env.NIMBUS_ENV ?? 'dev',
+          region: env.AWS_REGION ?? 'ap-southeast-2',
+        });
+      }
+
+      const coordinator = getCoordinatorStub(env);
+
+      // POST /api/matches -> create match (Admin only)
+      if (request.method === 'POST' && path === '/api/matches') {
+        const adminId = await requireAdmin(request, env);
+        const body = await parseBoundedJsonBody(request, MAX_ADMIN_HTTP_BODY_BYTES);
+        const result = await coordinator.createMatch({
+          adminId,
+          payload: body as Parameters<GameCoordinator['createMatch']>[0]['payload'],
+        });
+        return jsonResponse(result, result.idempotentReplay ? 200 : 201);
+      }
+
+      // GET /api/matches/active -> get active match (Admin only)
+      if (request.method === 'GET' && path === '/api/matches/active') {
+        await requireAdmin(request, env);
+        const active = await coordinator.getActiveMatch();
+        return jsonResponse({ activeMatch: active });
+      }
+
+      // GET /api/matches -> list matches (Admin only)
+      if (request.method === 'GET' && path === '/api/matches') {
+        await requireAdmin(request, env);
+        const matches = await coordinator.listMatches(25);
+        return jsonResponse({ matches });
+      }
+
+      // Match-scoped routes: /api/matches/:matchId/...
+      const matchRoute = /^\/api\/matches\/([^/]+)(?:\/(.+))?$/.exec(path);
+      if (matchRoute) {
+        const matchId = matchRoute[1];
+        const subPath = matchRoute[2] ?? '';
+
+        if (!SafeIdSchema.safeParse(matchId).success) {
+          return errorResponse('INVALID_IDENTIFIER', 'Invalid matchId format', 400);
+        }
+
+        // WebSocket upgrade: GET /api/matches/:matchId/ws
+        if (request.method === 'GET' && subPath === 'ws') {
+          if (url.searchParams.has('sessionToken') || url.searchParams.has('reconnectToken')) {
+            return errorResponse(
+              'QUERY_TOKEN_FORBIDDEN',
+              'Session and reconnect tokens must not be passed in URL query parameters; authenticate via auth.hello',
+              400,
+            );
+          }
+          validateWebSocketOrigin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          return getRoomStub(env, matchId).fetch(request);
+        }
+
+        // Public status: GET /api/matches/:matchId/public-status
+        if (request.method === 'GET' && subPath === 'public-status') {
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const snapshot = await getRoomStub(env, matchId).getEngineSnapshot();
+          return jsonResponse({
+            matchId: snapshot.matchId,
+            title: snapshot.title,
+            gameType: snapshot.gameType,
+            mode: snapshot.mode,
+            status: snapshot.status,
+            questionCount: snapshot.questionCount,
+            resultsPublished: snapshot.resultsPublished,
+            resultRevealPolicy: snapshot.resultRevealPolicy,
+          });
+        }
+
+        // Join match: POST /api/matches/:matchId/join
+        if (request.method === 'POST' && subPath === 'join') {
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+          const joined = await getRoomStub(env, matchId).joinParticipant(
+            body,
+            getClientIpKey(request),
+          );
+          return jsonResponse(joined, 201);
+        }
+
+        // Reconnect: POST /api/matches/:matchId/reconnect
+        if (request.method === 'POST' && subPath === 'reconnect') {
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+          const reconnected = await getRoomStub(env, matchId).reconnectWithToken(
+            body,
+            getClientIpKey(request),
+          );
+          return jsonResponse(reconnected);
+        }
+
+        // Admin status: GET /api/matches/:matchId
+        if (request.method === 'GET' && subPath === '') {
+          await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const snapshot = await getRoomStub(env, matchId).getEngineSnapshot();
+          return jsonResponse({ registry: registered, engine: snapshot });
+        }
+
+        // Admin host session bootstrap: POST /api/matches/:matchId/host-session
+        if (request.method === 'POST' && subPath === 'host-session') {
+          const adminId = await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const hostSession = await getRoomStub(env, matchId).createHostSession(adminId);
+          return jsonResponse(hostSession, 201);
+        }
+
+        // Admin session revocation: POST /api/matches/:matchId/sessions/revoke
+        if (request.method === 'POST' && subPath === 'sessions/revoke') {
+          const adminId = await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+          const revoked = await getRoomStub(env, matchId).revokeSession({ adminId, body });
+          return jsonResponse(revoked);
+        }
+
+        // Admin host lifecycle command: POST /api/matches/:matchId/commands
+        if (request.method === 'POST' && subPath === 'commands') {
+          const adminId = await requireAdmin(request, env);
+          const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+          const cmdResult = await coordinator.routeHostCommand({
+            matchId,
+            adminId,
+            command: body as Parameters<GameCoordinator['routeHostCommand']>[0]['command'],
+          });
+          return jsonResponse(cmdResult);
+        }
+
+        // Admin archive outbox status: GET /api/matches/:matchId/archive-status
+        if (request.method === 'GET' && subPath === 'archive-status') {
+          await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const outbox = await getRoomStub(env, matchId).getArchiveOutboxStatus();
+          return jsonResponse({ outbox });
+        }
+      }
+
+      return errorResponse('NOT_FOUND', 'Route not found', 404);
+    } catch (err) {
+      return mapError(err);
+    }
+  },
+};

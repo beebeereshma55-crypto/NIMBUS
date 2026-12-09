@@ -7,20 +7,28 @@
   "types": "dist/index.d.ts",
   "scripts": {
     "build": "tsc",
-    "test": "jest",
+    "types": "XDG_CONFIG_HOME=/tmp wrangler types",
+    "test": "jest && XDG_CONFIG_HOME=/tmp vitest run",
+    "test:jest": "jest",
     "test:unit": "jest --testPathIgnorePatterns=dynamodb-local.integration.test.ts",
-    "test:integration": "jest --testPathPattern=dynamodb-local.integration.test.ts"
+    "test:integration": "jest --testPathPattern=dynamodb-local.integration.test.ts",
+    "test:do": "XDG_CONFIG_HOME=/tmp vitest run"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1188.0",
-    "@aws-sdk/lib-dynamodb": "^3.1188.0"
+    "@aws-sdk/lib-dynamodb": "^3.1188.0",
+    "zod": "^4.6.7"
   },
   "devDependencies": {
+    "@cloudflare/vitest-pool-workers": "^0.23.0",
+    "@cloudflare/workers-types": "^5.20261208.1",
     "@types/jest": "^30.0.0",
     "@types/node": "^22.0.0",
     "jest": "^30.5.2",
     "ts-jest": "^29.4.15",
-    "typescript": "^5.9.3"
+    "typescript": "^5.9.3",
+    "vitest": "^4.1.12",
+    "wrangler": "^4.172.1"
   },
   "jest": {
     "testEnvironment": "node",

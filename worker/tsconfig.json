@@ -28,6 +28,7 @@
     ]
   },
   "include": [
+    "worker-configuration.d.ts",
     "src/**/*.ts",
     "test/**/*.ts"
   ],

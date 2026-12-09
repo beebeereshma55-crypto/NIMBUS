@@ -1,0 +1,80 @@
+name = "nimbus-realtime-worker"
+main = "src/worker-entry.ts"
+compatibility_date = "2026-08-22"
+compatibility_flags = ["nodejs_compat"]
+
+[observability]
+enabled = true
+
+[observability.traces]
+enabled = true
+head_sampling_rate = 0.1
+
+[[durable_objects.bindings]]
+name = "GAME_COORDINATOR"
+class_name = "GameCoordinator"
+
+[[durable_objects.bindings]]
+name = "GAME_ROOM"
+class_name = "GameRoom"
+
+[[migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+# Non-secret local/dev defaults only.
+# Secrets (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ADMIN_AUTH_SECRET) must ONLY
+# be supplied via `wrangler secret put` or gitignored `.dev.vars` for local dev.
+[vars]
+NIMBUS_ENV = "dev"
+AWS_REGION = "ap-southeast-2"
+DYNAMODB_MATCHES_TABLE = "dev-nimbus-matches"
+DYNAMODB_PARTICIPANTS_TABLE = "dev-nimbus-participants"
+DYNAMODB_ANSWERS_TABLE = "dev-nimbus-answers"
+ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+
+[env.staging]
+name = "nimbus-realtime-worker-staging"
+
+[[env.staging.durable_objects.bindings]]
+name = "GAME_COORDINATOR"
+class_name = "GameCoordinator"
+
+[[env.staging.durable_objects.bindings]]
+name = "GAME_ROOM"
+class_name = "GameRoom"
+
+[[env.staging.migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[env.staging.vars]
+NIMBUS_ENV = "staging"
+AWS_REGION = "ap-southeast-2"
+DYNAMODB_MATCHES_TABLE = "staging-nimbus-matches"
+DYNAMODB_PARTICIPANTS_TABLE = "staging-nimbus-participants"
+DYNAMODB_ANSWERS_TABLE = "staging-nimbus-answers"
+ALLOWED_ORIGINS = ""
+
+[env.production]
+name = "nimbus-realtime-worker-production"
+
+[[env.production.durable_objects.bindings]]
+name = "GAME_COORDINATOR"
+class_name = "GameCoordinator"
+
+[[env.production.durable_objects.bindings]]
+name = "GAME_ROOM"
+class_name = "GameRoom"
+
+[[env.production.migrations]]
+tag = "v1"
+new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[env.production.vars]
+NIMBUS_ENV = "production"
+AWS_REGION = "ap-southeast-2"
+DYNAMODB_MATCHES_TABLE = "production-nimbus-matches"
+DYNAMODB_PARTICIPANTS_TABLE = "production-nimbus-participants"
+DYNAMODB_ANSWERS_TABLE = "production-nimbus-answers"
+ALLOWED_ORIGINS = ""

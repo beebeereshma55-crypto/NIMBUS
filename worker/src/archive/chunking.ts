@@ -114,7 +114,7 @@ export function canonicalJson(value: unknown): string {
  */
 export async function sha256Canonical(value: unknown): Promise<string> {
   const bytes = textEncoder.encode(canonicalJson(value));
-  const digestBuffer = await globalThis.crypto.subtle.digest('SHA-256', bytes);
+  const digestBuffer = await crypto.subtle.digest('SHA-256', bytes);
   const digestArray = new Uint8Array(digestBuffer);
   return Array.from(digestArray, (b) => b.toString(16).padStart(2, '0')).join('');
 }
