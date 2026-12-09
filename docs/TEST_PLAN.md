@@ -1,6 +1,6 @@
 # NIMBUS Test Plan
 
-Status: Baseline plan. No tests are claimed to have run yet.
+Status: Baseline plan; DynamoDB Local Phase 1 data-model tests (`tests/dynamodb/`) are implemented and verified with fake data only. Application and AWS production load tests remain unexecuted pending implementation approval.
 
 ## 1. Unit tests
 - Competition Mode settings match the official rules.
@@ -21,8 +21,15 @@ Status: Baseline plan. No tests are claimed to have run yet.
 - Tug grace timeout preserves score/progress.
 - Quiz deadline remains server-authoritative through disconnect.
 - Archive outbox retries after simulated DynamoDB failure.
-- DynamoDB writes are idempotent and paginated reads are complete.
+- DynamoDB writes are idempotent, fenced against concurrent/stale workers, handle `UnprocessedItems` retries, and paginated GSI reads preserve shared rank independent of `participantId`.
+- Tug of War archive outcomes preserve team totals, aggregate answer time, winner, and tie-break outcome.
+- Large question snapshots and answer bundles chunk safely below 400 KB with collision-safe deterministic keys.
 - Result publication visibility follows admin settings.
+
+### Phase 1 DynamoDB Local harness (`tests/dynamodb/`)
+- Automated suite: `python3 -m unittest discover -s tests/dynamodb -p "test_*.py" -v` (see [tests/dynamodb/README.md](../tests/dynamodb/README.md)).
+- Covers schema/GSI validation, retry protocol, fencing, chunking, pagination, Tug of War outcomes, and privacy projection using fake data only.
+- **Limitation**: DynamoDB Local is not equivalent to AWS production load testing; it does not simulate `ap-southeast-2` network RTT, distributed storage nodes, or real `1,000 WCU/sec` partition throttling.
 
 ## 3. End-to-end tests
 - Admin login -> create question set -> create match -> open waiting room.
@@ -40,6 +47,7 @@ Status: Baseline plan. No tests are claimed to have run yet.
 - Test reconnect storms and WebSocket churn.
 - Run at least a 60-minute endurance test.
 - Record p50/p95/p99 answer acknowledgement latency, event propagation latency, reconnect time, CPU/duration, errors, and archive completion time.
+- Monitor DynamoDB `WriteThrottleEvents` and `ConsumedWriteCapacityUnits` on `nimbus-participants` and `LeaderboardByScore` during 500-participant archival bursts against an isolated `ap-southeast-2` test table (after approval).
 - Verify zero duplicate scoring and zero lost acknowledged answers.
 
 ## 5. Browser/device coverage

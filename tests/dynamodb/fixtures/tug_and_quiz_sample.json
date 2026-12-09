@@ -1,0 +1,113 @@
+{
+  "_note": "Fake test fixtures only. Do not place real student IDs or real match data here.",
+  "tugOfWarMatches": [
+    {
+      "matchId": "m_tug_score_win_001",
+      "title": "Fake Tug Higher Score Win",
+      "gameType": "TUG_OF_WAR",
+      "mode": "COMPETITION",
+      "resultRevealPolicy": "AFTER_MATCH_END",
+      "resultsPublished": true,
+      "publishedVersion": 1,
+      "questionCount": 4,
+      "createdByAdminId": "admin_fake_01",
+      "createdAt": "2026-12-10T08:00:00.000Z",
+      "completedAt": "2026-12-10T08:12:00.000Z",
+      "tugOfWarOutcome": {
+        "teams": {
+          "A": {
+            "teamId": "A",
+            "playerCount": 2,
+            "scoreMilli": 2000000,
+            "totalAnswerTimeMs": 28000,
+            "correctCount": 4,
+            "wrongCount": 4
+          },
+          "B": {
+            "teamId": "B",
+            "playerCount": 2,
+            "scoreMilli": 1500000,
+            "totalAnswerTimeMs": 19000,
+            "correctCount": 3,
+            "wrongCount": 5
+          }
+        },
+        "winnerTeamId": "A",
+        "tieBreakOutcome": "HIGHER_SCORE",
+        "ropeFinalPosition": 1
+      }
+    },
+    {
+      "matchId": "m_tug_time_tiebreak_002",
+      "title": "Fake Tug Tie-Break By Aggregate Time",
+      "gameType": "TUG_OF_WAR",
+      "mode": "COMPETITION",
+      "resultRevealPolicy": "AFTER_MATCH_END",
+      "resultsPublished": true,
+      "publishedVersion": 1,
+      "questionCount": 4,
+      "createdByAdminId": "admin_fake_01",
+      "createdAt": "2026-12-10T08:20:00.000Z",
+      "completedAt": "2026-12-10T08:32:00.000Z",
+      "tugOfWarOutcome": {
+        "teams": {
+          "A": {
+            "teamId": "A",
+            "playerCount": 2,
+            "scoreMilli": 2000000,
+            "totalAnswerTimeMs": 24500,
+            "correctCount": 4,
+            "wrongCount": 4
+          },
+          "B": {
+            "teamId": "B",
+            "playerCount": 2,
+            "scoreMilli": 2000000,
+            "totalAnswerTimeMs": 19200,
+            "correctCount": 4,
+            "wrongCount": 4
+          }
+        },
+        "winnerTeamId": "B",
+        "tieBreakOutcome": "LOWER_AGGREGATE_TIME",
+        "ropeFinalPosition": 0
+      }
+    },
+    {
+      "matchId": "m_tug_exact_tie_003",
+      "title": "Fake Tug Exact Tie",
+      "gameType": "TUG_OF_WAR",
+      "mode": "COMPETITION",
+      "resultRevealPolicy": "AFTER_MATCH_END",
+      "resultsPublished": true,
+      "publishedVersion": 1,
+      "questionCount": 4,
+      "createdByAdminId": "admin_fake_01",
+      "createdAt": "2026-12-10T08:40:00.000Z",
+      "completedAt": "2026-12-10T08:52:00.000Z",
+      "tugOfWarOutcome": {
+        "teams": {
+          "A": {
+            "teamId": "A",
+            "playerCount": 2,
+            "scoreMilli": 2000000,
+            "totalAnswerTimeMs": 22000,
+            "correctCount": 4,
+            "wrongCount": 4
+          },
+          "B": {
+            "teamId": "B",
+            "playerCount": 2,
+            "scoreMilli": 2000000,
+            "totalAnswerTimeMs": 22000,
+            "correctCount": 4,
+            "wrongCount": 4
+          }
+        },
+        "winnerTeamId": "TIE",
+        "tieBreakOutcome": "EXACT_TIE",
+        "ropeFinalPosition": 0
+      }
+    }
+  ]
+}

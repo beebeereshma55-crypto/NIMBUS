@@ -1,0 +1,18 @@
+# CDK build and synthesis outputs
+node_modules/
+dist/
+cdk.out/
+.cdk.staging/
+
+# TypeScript build artifacts
+*.js
+*.d.ts
+*.tsbuildinfo
+
+# Environment and local secrets (never commit credentials)
+.env
+.env.*
+!.env.example
+
+# Test coverage
+coverage/
