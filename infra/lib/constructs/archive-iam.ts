@@ -29,6 +29,11 @@ export interface ArchiveIamPolicyProps {
    * Partition-sharded answer bundle table.
    */
   readonly answersTable: dynamodb.ITable;
+
+  /**
+   * Authoritative AWS region enforced via IAM condition key. Defaults to `ap-southeast-2`.
+   */
+  readonly region?: string;
 }
 
 /**
@@ -46,6 +51,12 @@ export class ArchiveIamPolicy extends Construct {
   constructor(scope: Construct, id: string, props: ArchiveIamPolicyProps) {
     super(scope, id);
 
+    const regionCondition = {
+      StringEquals: {
+        'aws:RequestedRegion': props.region ?? 'ap-southeast-2',
+      },
+    };
+
     this.policyDocument = new iam.PolicyDocument({
       statements: [
         // AP1 (PutItem/UpdateItem), AP2 (BatchWriteItem), AP5 (GetItem), AP8 (Query), AP9 (UpdateItem)
@@ -60,6 +71,7 @@ export class ArchiveIamPolicy extends Construct {
             'dynamodb:Query',
           ],
           resources: [props.matchesTable.tableArn],
+          conditions: regionCondition,
         }),
         // AP7 (Query recent completed matches via sparse GSI)
         new iam.PolicyStatement({
@@ -67,6 +79,7 @@ export class ArchiveIamPolicy extends Construct {
           effect: iam.Effect.ALLOW,
           actions: ['dynamodb:Query'],
           resources: [`${props.matchesTable.tableArn}/index/${MATCHES_BY_COMPLETED_AT_INDEX}`],
+          conditions: regionCondition,
         }),
         // AP3 (BatchWriteItem), AP8 (GetItem), AP10 (Query participant IDs for export)
         new iam.PolicyStatement({
@@ -78,6 +91,7 @@ export class ArchiveIamPolicy extends Construct {
             'dynamodb:Query',
           ],
           resources: [props.participantsTable.tableArn],
+          conditions: regionCondition,
         }),
         // AP6 (Query ranked leaderboard via multi-attribute GSI)
         new iam.PolicyStatement({
@@ -85,6 +99,7 @@ export class ArchiveIamPolicy extends Construct {
           effect: iam.Effect.ALLOW,
           actions: ['dynamodb:Query'],
           resources: [`${props.participantsTable.tableArn}/index/${LEADERBOARD_BY_SCORE_INDEX}`],
+          conditions: regionCondition,
         }),
         // AP4 (BatchWriteItem), AP8 (Query), AP10 (BatchGetItem)
         new iam.PolicyStatement({
@@ -96,6 +111,7 @@ export class ArchiveIamPolicy extends Construct {
             'dynamodb:Query',
           ],
           resources: [props.answersTable.tableArn],
+          conditions: regionCondition,
         }),
       ],
     });

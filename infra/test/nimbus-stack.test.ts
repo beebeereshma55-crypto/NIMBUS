@@ -273,6 +273,7 @@ describe('NIMBUS Archive CDK Infrastructure', () => {
       Effect: string;
       Action: string | string[];
       Resource: unknown;
+      Condition?: Record<string, Record<string, string>>;
     }> = policyProps.PolicyDocument.Statement;
 
     expect(statements).toHaveLength(5);
@@ -288,6 +289,11 @@ describe('NIMBUS Archive CDK Infrastructure', () => {
 
     for (const stmt of statements) {
       expect(stmt.Effect).toBe('Allow');
+      expect(stmt.Condition).toEqual({
+        StringEquals: {
+          'aws:RequestedRegion': 'ap-southeast-2',
+        },
+      });
       const actions = Array.isArray(stmt.Action) ? stmt.Action : [stmt.Action];
       expect(actions.length).toBeGreaterThan(0);
 

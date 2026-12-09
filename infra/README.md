@@ -59,7 +59,9 @@ All tables use `PAY_PER_REQUEST` (On-Demand) billing and `AWS_MANAGED` server-si
 - `LeaderboardByScore` index: `dynamodb:Query`
 - `${env}-nimbus-answers` table: `dynamodb:BatchGetItem`, `dynamodb:BatchWriteItem`, `dynamodb:Query`
 
-Explicitly excluded: `dynamodb:*`, `dynamodb:Scan`, `dynamodb:DeleteTable`, `dynamodb:UpdateTable`, `dynamodb:DeleteItem`, and account-wide `*` resources. No IAM users, access keys, or roles are created.
+Explicitly excluded: `dynamodb:*`, `dynamodb:Scan`, `dynamodb:DeleteTable`, `dynamodb:UpdateTable`, `dynamodb:DeleteItem`, and account-wide `*` resources. Every statement enforces `"aws:RequestedRegion": "ap-southeast-2"`. No IAM users, access keys, or roles are created.
+
+For the full proposed per-environment IAM principal design, key rotation procedure, Cloudflare `wrangler secret` workflow, emergency revocation runbook, and CloudTrail monitoring plan, see [docs/AWS_CREDENTIALS_AND_IAM.md](../docs/AWS_CREDENTIALS_AND_IAM.md).
 
 ## Cloudflare Worker Credential Strategy
 
