@@ -1,10 +1,11 @@
 import { useEffect, useState, type ReactNode } from 'react';
-import { Navigate } from 'react-router-dom';
+import { Navigate, useLocation } from 'react-router-dom';
 import { NimbusApiClient } from '../../lib/api-client';
 import { clearAdminToken, getAdminToken } from '../../lib/admin-session';
 
 export function RequireAdmin({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<'checking' | 'allowed' | 'denied'>('checking');
+  const location = useLocation();
 
   useEffect(() => {
     let cancelled = false;
@@ -28,6 +29,6 @@ export function RequireAdmin({ children }: { children: ReactNode }) {
   if (status === 'checking') {
     return <div className="min-h-screen bg-[#070b16] p-8 text-center text-sm text-slate-400">Verifying administrator access…</div>;
   }
-  if (status === 'denied') return <Navigate to="/admin" replace />;
+  if (status === 'denied') return <Navigate to="/admin" replace state={{ from: location }} />;
   return <>{children}</>;
 }
