@@ -6,8 +6,8 @@ import { SafeIdSchema } from './protocol/http-schemas';
 
 export { GameCoordinator, GameRoom };
 
-export const MAX_PUBLIC_HTTP_BODY_BYTES = 16 * 1024; // 16 KB for join/reconnect
-export const MAX_ADMIN_HTTP_BODY_BYTES = 512 * 1024; // 512 KB for createMatch with up to 500 questions
+const MAX_PUBLIC_HTTP_BODY_BYTES = 16 * 1024; // 16 KB for join/reconnect
+const MAX_ADMIN_HTTP_BODY_BYTES = 512 * 1024; // 512 KB for createMatch with up to 500 questions
 
 const textEncoder = new TextEncoder();
 
