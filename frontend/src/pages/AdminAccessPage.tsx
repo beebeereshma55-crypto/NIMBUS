@@ -8,7 +8,7 @@ import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import { CreateMatchRequestSchema, type CoordinatorMatchSummary, type EngineSnapshotView, type GameType, type MatchQuestionInput } from '../contracts/api';
 
 type MatchDetails = { registry: CoordinatorMatchSummary; engine: EngineSnapshotView };
-type CreatedMatch = { matchId: string };
+type CreatedMatch = { match: { matchId: string }; };
 const makeId = () => crypto.randomUUID();
 const sampleQuestions: MatchQuestionInput[] = [
  {questionId:'question_001',orderIndex:0,prompt:'Which planet is known as the Red Planet?',options:[{optionId:'a',label:'Venus'},{optionId:'b',label:'Mars'},{optionId:'c',label:'Jupiter'},{optionId:'d',label:'Mercury'}],correctOptionId:'b',explanation:'Mars is known as the Red Planet.',timeLimitSec:60,basePoints:500},
@@ -37,7 +37,7 @@ export function AdminAccessPage() {
    const questions=raw.map((q,i)=>({...q,orderIndex:i,timeLimitSec:gameType==='LIVE_QUIZ'?timer:q.timeLimitSec,basePoints:gameType==='LIVE_QUIZ'?500:q.basePoints}));
    const payload=CreateMatchRequestSchema.parse({requestId:makeId(),title:title.trim(),gameType,mode:'COMPETITION',resultRevealPolicy:'AFTER_ADMIN_PUBLISH',questions,config:gameType==='LIVE_QUIZ'?{officialTimeLimitSec:timer,maxParticipants:500}:{maxParticipants:10}});
    const result=await api.createMatch(payload) as CreatedMatch;
-   await refresh();await openMatch(result.matchId);setNotice('Competition created. Open the lobby when you are ready.');setCreating(false);
+   await refresh();await openMatch(result.match.matchId);setNotice('Competition created. Open the lobby when you are ready.');setCreating(false);
  }catch(x){setError(x instanceof Error?x.message:'Could not create competition.');}finally{setBusy(false);}}
  async function command(name:string){if(!api||!selected)return;setBusy(true);setError('');setNotice('');try{const latest=await api.matchDetails<MatchDetails>(selected.engine.matchId);await api.sendHostCommand(selected.engine.matchId,{commandId:makeId(),command:name,expectedEventSeq:latest.engine.eventSeq});setSelected(await api.matchDetails<MatchDetails>(selected.engine.matchId));await refresh();setNotice(name.replaceAll('_',' ')+' completed.');}catch(x){setError(x instanceof Error?x.message:'Command failed. Refresh and try again.');}finally{setBusy(false);}}
  function signOut(){setApi(null);setToken('');setMatches([]);setSelected(null);setError('');setNotice('');}
