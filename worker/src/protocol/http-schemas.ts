@@ -44,6 +44,7 @@ export const CreateMatchRequestSchema = z.object({
       httpRateLimitWindowMs: z.number().int().min(100).max(300_000).optional(),
       officialTimeLimitSec: z.union([z.literal(60), z.literal(120)]).optional(),
       maxParticipants: z.number().int().min(1).max(2_000).optional(),
+      questionDistributionMode: z.enum(['SHARED_SET', 'UNIQUE_PER_PLAYER']).optional(),
       customConfig: z
         .object({
           negativeMarkingMilli: z.number().int().min(0).max(1_000_000).optional(),
