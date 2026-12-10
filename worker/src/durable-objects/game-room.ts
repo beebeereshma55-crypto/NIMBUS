@@ -24,6 +24,7 @@ import {
   computeTugLiveProgress,
   computeTugOfWarOutcome,
   generateTugParticipantQuestionOrder,
+  generateUniqueTugQuestionAllocations,
   resolveTugOfWarMatchRules,
   scoreTugOfWarAnswer,
   TUG_ROPE_CENTER,
@@ -220,6 +221,7 @@ interface MatchConfigJson {
   readonly httpRateLimitWindowMs: number;
   readonly officialTimeLimitSec: OfficialLiveQuizTimerSec | null;
   readonly maxParticipants: number;
+  readonly questionDistributionMode: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
   readonly customConfig: CustomQuizRulesConfig;
 }
 
@@ -308,6 +310,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       httpRateLimitWindowMs: parsed.httpRateLimitWindowMs ?? DEFAULT_HTTP_RATE_LIMIT_WINDOW_MS,
       officialTimeLimitSec: parsed.officialTimeLimitSec ?? null,
       maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
+      questionDistributionMode: parsed.questionDistributionMode ?? 'SHARED_SET',
       customConfig: parsed.customConfig ?? {
         negativeMarkingMilli: 0,
         allowAnswerChange: false,
@@ -1044,6 +1047,9 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     let resolvedCustomConfig: CustomQuizRulesConfig;
     try {
       if (params.payload.gameType === 'TUG_OF_WAR') {
+        if ((params.payload.config?.questionDistributionMode ?? 'SHARED_SET') === 'UNIQUE_PER_PLAYER' && params.payload.mode !== 'CUSTOM') {
+          throw new GameRoomError('OFFICIAL_RULES_LOCKED', 'Unique question allocation changes the official PDF rule that every player answers every question. Select Custom Mode to use it.', 400);
+        }
         const tugRules = resolveTugOfWarMatchRules(params.payload);
         resolvedMaxParticipants = tugRules.maxTotalPlayers;
         resolvedCustomConfig = {
@@ -1087,6 +1093,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         params.payload.config?.httpRateLimitWindowMs ?? DEFAULT_HTTP_RATE_LIMIT_WINDOW_MS,
       officialTimeLimitSec: resolvedOfficialTimeLimitSec,
       maxParticipants: resolvedMaxParticipants,
+      questionDistributionMode: params.payload.config?.questionDistributionMode ?? 'SHARED_SET',
       customConfig: resolvedCustomConfig,
     };
 
@@ -1290,12 +1297,14 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           )
           .toArray()
           .map((q) => q.question_id);
-        const shuffledOrder = generateTugParticipantQuestionOrder({
-          matchId: freshState.match_id,
-          participantId,
-          orderedQuestionIds,
-        });
-        questionOrderJson = JSON.stringify(shuffledOrder);
+        if (config.questionDistributionMode === 'SHARED_SET') {
+          const shuffledOrder = generateTugParticipantQuestionOrder({
+            matchId: freshState.match_id,
+            participantId,
+            orderedQuestionIds,
+          });
+          questionOrderJson = JSON.stringify(shuffledOrder);
+        }
       }
 
       this.sql.exec(
@@ -1810,6 +1819,31 @@ export class GameRoom extends DurableObject<WorkerEnv> {
             const allQuestions = this.sql
               .exec<QuestionRow>('SELECT * FROM match_questions ORDER BY question_index ASC')
               .toArray();
+            const participantsForStart = this.sql
+              .exec<ParticipantRow>('SELECT * FROM participants ORDER BY joined_at_ms ASC')
+              .toArray();
+            if (config.questionDistributionMode === 'UNIQUE_PER_PLAYER') {
+              let allocations: Record<string, string[]>;
+              try {
+                allocations = generateUniqueTugQuestionAllocations({
+                  matchId: state.match_id,
+                  participantIds: participantsForStart.map((p) => p.participant_id),
+                  orderedQuestionIds: allQuestions.map((q) => q.question_id),
+                });
+              } catch (err) {
+                if (err instanceof RuleValidationError) {
+                  throw new GameRoomError(err.code, err.message, err.status);
+                }
+                throw err;
+              }
+              for (const p of participantsForStart) {
+                this.sql.exec(
+                  'UPDATE participants SET question_order_json = ?, current_step_index = 0 WHERE participant_id = ?',
+                  JSON.stringify(allocations[p.participant_id]),
+                  p.participant_id,
+                );
+              }
+            }
             const totalTimeLimitSec = allQuestions.reduce((sum, q) => sum + q.time_limit_sec, 0);
             const firstQuestion = allQuestions[0];
             const deadlineAtMs = computeDeadlineMs(nowMs, totalTimeLimitSec);
