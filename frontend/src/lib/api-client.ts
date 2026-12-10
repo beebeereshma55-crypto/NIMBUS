@@ -1,0 +1,152 @@
+import type {
+  ApiErrorEnvelope,
+  CreateMatchRequest,
+  JoinMatchRequest,
+  JoinMatchResponse,
+  PublicMatchStatusResponse,
+  ReconnectHttpRequestSchema,
+  WorkerHealthResponse,
+} from '../contracts/api';
+import { JoinMatchRequestSchema, CreateMatchRequestSchema } from '../contracts/api';
+
+export class ApiClientError extends Error {
+  readonly status: number;
+  readonly code: string;
+
+  constructor(message: string, status: number, code = 'HTTP_ERROR') {
+    super(message);
+    this.name = 'ApiClientError';
+    this.status = status;
+    this.code = code;
+  }
+}
+
+export interface ApiClientOptions {
+  readonly baseUrl?: string;
+  readonly getAccessToken?: () => string | null | undefined;
+  readonly fetchImpl?: typeof fetch;
+}
+
+export class NimbusApiClient {
+  private readonly baseUrl: string;
+  private readonly getAccessToken?: ApiClientOptions['getAccessToken'];
+  private readonly fetchImpl: typeof fetch;
+
+  constructor(options: ApiClientOptions = {}) {
+    this.baseUrl = (options.baseUrl ?? '').replace(/\/$/, '');
+    this.getAccessToken = options.getAccessToken;
+    this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
+  }
+
+  private async request<T>(
+    path: string,
+    init: RequestInit = {},
+    authenticated = false,
+  ): Promise<T> {
+    const headers = new Headers(init.headers);
+    headers.set('Accept', 'application/json');
+    if (init.body !== undefined) headers.set('Content-Type', 'application/json');
+
+    if (authenticated) {
+      const token = this.getAccessToken?.();
+      if (!token) throw new ApiClientError('Admin authorization is required.', 401, 'ADMIN_TOKEN_REQUIRED');
+      headers.set('Authorization', `Bearer ${token}`);
+    }
+
+    let response: Response;
+    try {
+      response = await this.fetchImpl(`${this.baseUrl}${path}`, {
+        ...init,
+        headers,
+        credentials: 'same-origin',
+        cache: 'no-store',
+      });
+    } catch {
+      throw new ApiClientError('Cannot reach the NIMBUS server. Check your connection.', 0, 'NETWORK_ERROR');
+    }
+
+    const raw = await response.text();
+    let payload: unknown = null;
+    if (raw) {
+      try {
+        payload = JSON.parse(raw);
+      } catch {
+        throw new ApiClientError('The server returned an invalid response.', response.status, 'INVALID_RESPONSE');
+      }
+    }
+
+    if (!response.ok) {
+      const envelope = payload as Partial<ApiErrorEnvelope> | null;
+      throw new ApiClientError(
+        envelope?.error?.message ?? `Request failed (${response.status}).`,
+        response.status,
+        envelope?.error?.code ?? 'HTTP_ERROR',
+      );
+    }
+
+    return payload as T;
+  }
+
+  health(): Promise<WorkerHealthResponse> {
+    return this.request('/health');
+  }
+
+  publicMatchStatus(matchId: string): Promise<PublicMatchStatusResponse> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/public-status`);
+  }
+
+  joinMatch(matchId: string, input: JoinMatchRequest): Promise<JoinMatchResponse> {
+    const body = JoinMatchRequestSchema.parse(input);
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/join`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  reconnectMatch(matchId: string, reconnectToken: string): Promise<JoinMatchResponse> {
+    const body = { reconnectToken };
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/reconnect`, {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  createMatch(input: CreateMatchRequest): Promise<unknown> {
+    const body = CreateMatchRequestSchema.parse(input);
+    return this.request('/api/matches', { method: 'POST', body: JSON.stringify(body) }, true);
+  }
+
+  activeMatch<T = unknown>(): Promise<{ activeMatch: T | null }> {
+    return this.request('/api/matches/active', {}, true);
+  }
+
+  listMatches<T = unknown>(): Promise<{ matches: T[] }> {
+    return this.request('/api/matches', {}, true);
+  }
+
+  matchDetails<T = unknown>(matchId: string): Promise<T> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}`, {}, true);
+  }
+
+  createHostSession<T = unknown>(matchId: string): Promise<T> {
+    return this.request(
+      `/api/matches/${encodeURIComponent(matchId)}/host-session`,
+      { method: 'POST' },
+      true,
+    );
+  }
+
+  sendHostCommand<T = unknown>(matchId: string, command: Record<string, unknown>): Promise<T> {
+    return this.request(
+      `/api/matches/${encodeURIComponent(matchId)}/commands`,
+      { method: 'POST', body: JSON.stringify(command) },
+      true,
+    );
+  }
+
+  archiveStatus<T = unknown>(matchId: string): Promise<T> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/archive-status`, {}, true);
+  }
+}
+
+export const nimbusApi = new NimbusApiClient();
