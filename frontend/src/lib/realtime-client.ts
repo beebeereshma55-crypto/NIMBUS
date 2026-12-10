@@ -6,6 +6,7 @@ import {
   type ClientWsMessage,
   type ServerWsMessage,
 } from '../contracts/ws';
+import { serverClock } from './server-clock';
 
 export type RealtimeStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed';
 export type RealtimeCredential =
@@ -89,7 +90,6 @@ export class NimbusRealtimeClient {
           : { reconnectToken: this.credential.token }),
       };
       this.send(auth);
-      this.startHeartbeat();
     });
 
     socket.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
@@ -127,11 +127,19 @@ export class NimbusRealtimeClient {
         if (message.eventSeq < this.lastEventSeq) return;
         this.lastEventSeq = Math.max(this.lastEventSeq, message.eventSeq);
       }
+      const receivedAtMs = Date.now();
+      if ('serverNowMs' in message && typeof message.serverNowMs === 'number') {
+        const sampleStartedAt = message.type === 'pong' && message.clientSentAtMs !== undefined
+          ? message.clientSentAtMs
+          : receivedAtMs;
+        serverClock.synchronize(message.serverNowMs, sampleStartedAt, receivedAtMs);
+      }
       if (message.type === 'auth.validated') {
         this.credential = { type: 'reconnect', token: message.reconnectToken };
         this.options.onCredential?.(this.credential);
         this.reconnectAttempts = 0;
         this.setStatus('connected');
+        this.startHeartbeat();
       } else if (message.type === 'connection.ack') {
         this.setStatus('connected');
       } else if (message.type === 'error' && !message.retryable) {

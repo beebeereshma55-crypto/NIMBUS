@@ -4,10 +4,9 @@ import type {
   JoinMatchRequest,
   JoinMatchResponse,
   PublicMatchStatusResponse,
-  ReconnectHttpRequestSchema,
   WorkerHealthResponse,
 } from '../contracts/api';
-import { JoinMatchRequestSchema, CreateMatchRequestSchema } from '../contracts/api';
+import { CreateMatchRequestSchema, JoinMatchRequestSchema, ReconnectHttpRequestSchema } from '../contracts/api';
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -104,7 +103,7 @@ export class NimbusApiClient {
   }
 
   reconnectMatch(matchId: string, reconnectToken: string): Promise<JoinMatchResponse> {
-    const body = { reconnectToken };
+    const body = ReconnectHttpRequestSchema.parse({ reconnectToken });
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/reconnect`, {
       method: 'POST',
       body: JSON.stringify(body),
