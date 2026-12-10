@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useState, type FormEvent } from 'react';
 import { Activity, ArrowLeft, ArrowRight, LockKeyhole, LogOut, ShieldCheck, Swords, Trophy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
@@ -13,7 +13,7 @@ export function AdminAccessPage() {
   const [matches,setMatches]=useState<CoordinatorMatchSummary[]>([]);
   const [busy,setBusy]=useState(false);
   const [error,setError]=useState('');
-  async function signIn(event:React.FormEvent<HTMLFormElement>){
+  async function signIn(event:FormEvent<HTMLFormElement>){
     event.preventDefault();setBusy(true);setError('');
     const candidate=new NimbusApiClient({getAccessToken:()=>token});
     try{const result=await candidate.listMatches<CoordinatorMatchSummary>();setMatches(result.matches);setApi(candidate);}

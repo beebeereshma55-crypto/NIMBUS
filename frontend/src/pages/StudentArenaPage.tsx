@@ -1,4 +1,4 @@
-import { useMemo, useState } from 'react';
+import { useMemo, useState, type FormEvent } from 'react';
 import { Activity, ArrowLeft, ArrowRight, CheckCircle2, Clock3, Gamepad2, LoaderCircle, ShieldCheck, Users, Wifi, WifiOff } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
@@ -36,7 +36,7 @@ export function StudentArenaPage() {
     onCredential: (next) => setCredential(next),
   });
 
-  async function join(event: React.FormEvent<HTMLFormElement>) {
+  async function join(event: FormEvent<HTMLFormElement>) {
     event.preventDefault(); setError(''); setBusy(true);
     try {
       const status = await api.publicMatchStatus(matchId.trim());
