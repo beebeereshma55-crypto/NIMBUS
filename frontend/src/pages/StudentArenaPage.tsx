@@ -1,89 +1,66 @@
-import { useMemo, useState, type FormEvent } from 'react';
-import { ArrowLeft, ArrowRight, CheckCircle2, Clock3, Gamepad2, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
+import { useEffect, useMemo, useState, type FormEvent } from 'react';
+import { ArrowLeft, ArrowRight, CheckCircle2, Clock3, Gamepad2, ShieldCheck, Wifi, WifiOff, Trophy, Users } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
 import { NimbusApiClient, ApiClientError } from '../lib/api-client';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
-import type { JoinMatchResponse } from '../contracts/api';
+import { serverClock } from '../lib/server-clock';
+import type { JoinMatchResponse, PublicMatchStatusResponse } from '../contracts/api';
 import type { RealtimeCredential } from '../lib/realtime-client';
-import type { ServerWsMessage } from '../contracts/ws';
+import type { LeaderboardEntry, PublicQuestion, ServerWsMessage, TugLiveState } from '../contracts/ws';
 
 const messageId = () => crypto.randomUUID();
+type AcceptedAnswer = { questionId:string; selectedOptionId:string; isCorrect?:boolean; scoreDeltaMilli?:number; answerDurationMs:number };
 export function StudentArenaPage() {
-  const [matchId, setMatchId] = useState('');
-  const [displayName, setDisplayName] = useState('');
-  const [studentId, setStudentId] = useState('');
-  const [teamId, setTeamId] = useState<'A'|'B'>('A');
-  const [joined, setJoined] = useState<JoinMatchResponse|null>(null);
-  const [credential, setCredential] = useState<RealtimeCredential|null>(null);
-  const [participants, setParticipants] = useState(0);
-  const [matchTitle, setMatchTitle] = useState('');
-  const [matchState, setMatchState] = useState('LOBBY');
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
-  const api = useMemo(() => new NimbusApiClient(), []);
-  const onMessage = (message: ServerWsMessage) => {
-    if (message.type === 'lobby.snapshot') { setParticipants(message.participants.length); setMatchState(message.status); }
-    if (message.type === 'player.joined') setParticipants((n) => n + 1);
-    if (message.type === 'match.state') setMatchState(message.status);
-  };
-  const realtime = useRealtimeConnection({
-    matchId: joined?.matchId ?? null,
-    credential,
-    onMessage,
-    onCredential: (next) => setCredential(next),
-  });
-
-  async function join(event: FormEvent<HTMLFormElement>) {
-    event.preventDefault(); setError(''); setBusy(true);
-    try {
-      const status = await api.publicMatchStatus(matchId.trim());
-      setMatchTitle(status.title);
-      if (status.status !== 'LOBBY' && status.status !== 'CREATED') {
-        throw new Error('This match is not accepting new players right now.');
-      }
-      const response = await api.joinMatch(matchId.trim(), {
-        displayName: displayName.trim(), studentId,
-        ...(status.gameType === 'TUG_OF_WAR' ? { teamId } : {}),
-      });
-      setJoined(response); setCredential({type:'session',token:response.sessionToken});
-    } catch (cause) {
-      setError(cause instanceof ApiClientError ? cause.message : cause instanceof Error ? cause.message : 'Could not join this match.');
-    } finally { setBusy(false); }
+ const [matchId,setMatchId]=useState('');const [displayName,setDisplayName]=useState('');const [studentId,setStudentId]=useState('');const [teamId,setTeamId]=useState<'A'|'B'>('A');
+ const [joined,setJoined]=useState<JoinMatchResponse|null>(null);const [credential,setCredential]=useState<RealtimeCredential|null>(null);
+ const [participants,setParticipants]=useState(0);const [matchTitle,setMatchTitle]=useState('');const [gameType,setGameType]=useState<'LIVE_QUIZ'|'TUG_OF_WAR'|null>(null);const [matchState,setMatchState]=useState('LOBBY');
+ const [question,setQuestion]=useState<PublicQuestion|null>(null);const [questionIndex,setQuestionIndex]=useState(0);const [questionCount,setQuestionCount]=useState(0);const [deadline,setDeadline]=useState<number|null>(null);const [now,setNow]=useState(Date.now());
+ const [selectedOption,setSelectedOption]=useState('');const [accepted,setAccepted]=useState<AcceptedAnswer|null>(null);const [answerError,setAnswerError]=useState('');
+ const [leaderboard,setLeaderboard]=useState<LeaderboardEntry[]>([]);const [tugState,setTugState]=useState<TugLiveState|null>(null);const [completed,setCompleted]=useState(false);const [resultsPublished,setResultsPublished]=useState(false);
+ const [busy,setBusy]=useState(false);const [error,setError]=useState('');
+ const api=useMemo(()=>new NimbusApiClient(),[]);
+ const onMessage=(m:ServerWsMessage)=>{
+  if(m.type==='lobby.snapshot'){setParticipants(m.participants.length);setMatchState(m.status);}
+  if(m.type==='player.joined')setParticipants(n=>n+1);
+  if(m.type==='match.state'){setMatchState(m.status);setQuestionIndex(m.currentQuestionIndex);setResultsPublished(m.resultsPublished);if(m.tugState)setTugState(m.tugState);}
+  if(m.type==='question.delivered'){setQuestion(m.question);setQuestionIndex(m.question.questionIndex);setDeadline(m.deadlineAtMs);setSelectedOption('');setAccepted(null);setAnswerError('');setCompleted(false);}
+  if(m.type==='timer.sync'){setDeadline(m.deadlineAtMs);if(m.roundStatus==='CLOSED')setDeadline(null);}
+  if(m.type==='answer.accepted'){setAccepted({questionId:m.questionId,selectedOptionId:m.selectedOptionId,isCorrect:m.isCorrect,scoreDeltaMilli:m.scoreDeltaMilli,answerDurationMs:m.answerDurationMs});setSelectedOption(m.selectedOptionId);if(m.participantCompleted)setCompleted(true);}
+  if(m.type==='answer.rejected'){setAnswerError(m.message);}
+  if(m.type==='leaderboard.updated'){setLeaderboard(m.entries);if(m.tugState)setTugState(m.tugState);}
+  if(m.type==='reconnect.snapshot'){
+   setMatchState(m.matchStatus);setQuestion(m.currentQuestion);setResultsPublished(m.resultsPublished);setLeaderboard(m.leaderboard);if(m.tugState)setTugState(m.tugState);
+   if(m.activeRound){setQuestionIndex(m.activeRound.questionIndex);setDeadline(m.activeRound.deadlineAtMs);if(m.activeRound.roundStatus!=='ACTIVE')setDeadline(null);}
+   if(m.myAcceptedAnswerForActiveRound)setAccepted({questionId:m.myAcceptedAnswerForActiveRound.questionId,selectedOptionId:m.myAcceptedAnswerForActiveRound.selectedOptionId,isCorrect:m.myAcceptedAnswerForActiveRound.isCorrect,scoreDeltaMilli:m.myAcceptedAnswerForActiveRound.scoreDeltaMilli,answerDurationMs:m.myAcceptedAnswerForActiveRound.answerDurationMs});
+   if(m.myParticipant){setCompleted(m.myParticipant.unansweredCount!==null&&m.myParticipant.unansweredCount>0&&m.matchStatus==='COMPLETED');}
   }
-
-  function ready() {
-    if (!joined) return;
-    realtime.send({protocolVersion:'1.0',messageId:messageId(),matchId:joined.matchId,type:'player.ready',ready:true});
-  }
-
-  return <AppShell><div className="mx-auto max-w-5xl">
-    <Link to="/" className="mb-6 inline-flex items-center gap-2 text-xs font-semibold text-slate-400 hover:text-cyan-200"><ArrowLeft className="h-4 w-4"/> Back to overview</Link>
-    {!joined ? <div className="grid overflow-hidden rounded-[2rem] border border-white/10 bg-slate-950/70 shadow-2xl lg:grid-cols-[.85fr_1.15fr]">
-      <aside className="relative hidden min-h-[560px] overflow-hidden border-r border-white/10 bg-gradient-to-br from-cyan-950/70 via-slate-950 to-violet-950/60 p-9 lg:flex lg:flex-col lg:justify-between">
-        <div className="auth-orbit" aria-hidden="true"/><div className="relative z-10"><span className="mb-5 inline-flex rounded-full border border-cyan-300/20 bg-cyan-300/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[.2em] text-cyan-200">Player gateway</span><h1 className="text-4xl font-black leading-tight text-white">Your next<br/><span className="hero-title-gradient">move matters.</span></h1><p className="mt-4 max-w-xs text-sm leading-6 text-slate-400">Enter your match code and verified student details to step into the live arena.</p></div>
-        <div className="relative z-10 space-y-3 text-xs text-slate-400"><p className="flex items-center gap-2"><ShieldCheck className="h-4 w-4 text-emerald-300"/> One match-scoped player session</p><p className="flex items-center gap-2"><Wifi className="h-4 w-4 text-cyan-300"/> Automatic reconnect support</p><p className="flex items-center gap-2"><Clock3 className="h-4 w-4 text-amber-300"/> Server-controlled timers</p></div>
-      </aside>
-      <div className="p-6 sm:p-10"><div className="mb-8"><div className="mb-3 grid h-12 w-12 place-items-center rounded-2xl border border-cyan-300/20 bg-cyan-300/10 text-cyan-200"><Gamepad2 className="h-6 w-6"/></div><p className="text-[10px] font-bold uppercase tracking-[.22em] text-cyan-200">NIMBUS · Student Arena</p><h2 className="mt-2 text-2xl font-extrabold text-white">Join a competition</h2><p className="mt-2 text-sm text-slate-400">Use the match ID shared by your event host.</p></div>
-        <form onSubmit={join} className="space-y-5">
-          <Input label="Match ID" placeholder="Enter match code" value={matchId} onChange={e=>setMatchId(e.target.value.trim())} required minLength={4} maxLength={64} autoCapitalize="none"/>
-          <Input label="Your name" placeholder="Name shown on the leaderboard" value={displayName} onChange={e=>setDisplayName(e.target.value)} required maxLength={48} autoComplete="name"/>
-          <Input label="7-digit Student ID" placeholder="0000000" value={studentId} onChange={e=>setStudentId(e.target.value.replace(/\D/g,'').slice(0,7))} required inputMode="numeric" pattern="\d{7}" maxLength={7} hint="Enter exactly 7 numeric digits."/>
-          <div><label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-300">Team selection <span className="normal-case font-normal text-slate-500">(Tug of War only)</span></label><div className="grid grid-cols-2 gap-3">{(['A','B'] as const).map(team=><button key={team} type="button" onClick={()=>setTeamId(team)} className={['rounded-xl border p-3 text-sm font-bold transition-all',teamId===team?'border-amber-300/50 bg-amber-300/10 text-amber-100 shadow-[0_0_22px_-12px_rgba(245,158,11,.7)]':'border-white/10 bg-white/[.03] text-slate-400 hover:border-white/20'].join(' ')}>Team {team}</button>)}</div></div>
-          {error && <p role="alert" className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-xs text-rose-200">{error}</p>}
-          <Button type="submit" size="lg" fullWidth loading={busy} leftIcon={<ArrowRight className="h-4 w-4"/>}>Find match & join</Button>
-        </form>
-        <p className="mt-5 text-center text-[11px] leading-5 text-slate-500">No student account required. Your Student ID is used only for this match.</p>
-      </div>
-    </div> : <div className="rounded-[2rem] border border-emerald-300/20 bg-slate-950/75 p-6 shadow-2xl sm:p-10">
-      <div className="flex flex-wrap items-center justify-between gap-3"><span className="inline-flex items-center gap-2 rounded-full border border-emerald-300/20 bg-emerald-300/10 px-3 py-1.5 text-xs font-bold text-emerald-200"><CheckCircle2 className="h-4 w-4"/> Joined successfully</span><span className="font-mono text-xs text-slate-500">{joined.matchId}</span></div>
-      <h1 className="mt-6 text-3xl font-black text-white">{matchTitle || 'Competition lobby'}</h1><p className="mt-2 text-sm text-slate-400">Welcome, {displayName}. You are registered for this match.</p>
-      <div className="mt-8 grid gap-3 sm:grid-cols-3"><div className="rounded-2xl border border-white/10 bg-white/[.03] p-4"><p className="text-xs text-slate-500">Players in lobby</p><p className="mt-2 text-2xl font-black text-white">{participants}</p></div><div className="rounded-2xl border border-white/10 bg-white/[.03] p-4"><p className="text-xs text-slate-500">Match status</p><p className="mt-2 text-lg font-bold text-cyan-200">{matchState.replace('_',' ')}</p></div><div className="rounded-2xl border border-white/10 bg-white/[.03] p-4"><p className="text-xs text-slate-500">Connection</p><p className="mt-2 flex items-center gap-2 text-lg font-bold text-white">{realtime.status==='connected'?<Wifi className="h-4 w-4 text-emerald-300"/>:<WifiOff className="h-4 w-4 text-amber-300"/>}{realtime.status}</p></div></div>
-      {realtime.error && <p role="alert" className="mt-4 text-xs text-rose-300">{realtime.error}</p>}
-      <div className="mt-7 flex flex-wrap gap-3"><Button onClick={ready} disabled={realtime.status!=='connected'} leftIcon={<CheckCircle2 className="h-4 w-4"/>}>I'm ready</Button><Button variant="secondary" onClick={()=>{realtime.disconnect();setJoined(null);setCredential(null);setParticipants(0);}}>Leave lobby</Button></div>
-      <p className="mt-5 text-xs text-slate-500">Keep this tab open. Your match state is controlled by the host; the countdown and scoring are authoritative on the server.</p>
-    </div>}
-  </div></AppShell>;
+ };
+ const realtime=useRealtimeConnection({matchId:joined?.matchId??null,credential,onMessage,onCredential:setCredential});
+ useEffect(()=>{const id=window.setInterval(()=>setNow(serverClock.now()),200);return()=>window.clearInterval(id);},[]);
+ useEffect(()=>{if(!joined||!realtime.send)return;const onVisibility=()=>{realtime.send({protocolVersion:'1.0',messageId:messageId(),matchId:joined.matchId,type:'player.visibility',state:document.visibilityState==='hidden'?'HIDDEN':'VISIBLE'});};document.addEventListener('visibilitychange',onVisibility);return()=>document.removeEventListener('visibilitychange',onVisibility);},[joined?.matchId,realtime.send]);
+ async function join(e:FormEvent<HTMLFormElement>){e.preventDefault();setError('');setBusy(true);try{
+  const status:PublicMatchStatusResponse=await api.publicMatchStatus(matchId.trim());setMatchTitle(status.title);setGameType(status.gameType);setQuestionCount(status.questionCount);
+  if(status.status!=='LOBBY'&&status.status!=='CREATED')throw new Error('This match is not accepting new players right now.');
+  const response=await api.joinMatch(matchId.trim(),{displayName:displayName.trim(),studentId,...(status.gameType==='TUG_OF_WAR'?{teamId}:{})});
+  setJoined(response);setCredential({type:'session',token:response.sessionToken});setMatchState(status.status);
+ }catch(x){setError(x instanceof ApiClientError?x.message:x instanceof Error?x.message:'Could not join this match.');}finally{setBusy(false);}}
+ function submitAnswer(optionId:string){if(!joined||!question||accepted||!deadline||serverClock.remainingMs(deadline)===0)return;setSelectedOption(optionId);setAnswerError('');const sent=realtime.send({protocolVersion:'1.0',messageId:messageId(),matchId:joined.matchId,type:'player.answer',questionId:question.questionId,selectedOptionId:optionId,idempotencyKey:messageId()});if(!sent)setAnswerError('Answer could not be sent. Check your connection and try again.');}
+ function ready(){if(joined)realtime.send({protocolVersion:'1.0',messageId:messageId(),matchId:joined.matchId,type:'player.ready',ready:true});}
+ const remaining=deadline?Math.ceil(Math.max(0,deadline-now)/1000):null;const myRank=leaderboard.find(x=>x.participantId===joined?.participantId);
+ return <AppShell><div className="mx-auto max-w-5xl"><Link to="/" className="mb-6 inline-flex items-center gap-2 text-xs font-semibold text-slate-400 hover:text-cyan-200"><ArrowLeft className="h-4 w-4"/> Back to overview</Link>
+ {!joined?<div className="grid overflow-hidden rounded-[2rem] border border-white/10 bg-slate-950/70 shadow-2xl lg:grid-cols-[.85fr_1.15fr]"><aside className="relative hidden min-h-[560px] flex-col justify-between overflow-hidden border-r border-white/10 bg-gradient-to-br from-cyan-950/70 via-slate-950 to-violet-950/60 p-9 lg:flex"><div className="auth-orbit"/><div className="relative"><span className="mb-5 inline-flex rounded-full border border-cyan-300/20 bg-cyan-300/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[.2em] text-cyan-200">Player gateway</span><h1 className="text-4xl font-black text-white">Your next<br/><span className="hero-title-gradient">move matters.</span></h1><p className="mt-4 max-w-xs text-sm leading-6 text-slate-400">Enter your match code and student details to step into the live arena.</p></div><div className="relative space-y-3 text-xs text-slate-400"><p className="flex gap-2"><ShieldCheck className="h-4 w-4 text-emerald-300"/> One match-scoped player session</p><p className="flex gap-2"><Wifi className="h-4 w-4 text-cyan-300"/> Automatic reconnect support</p><p className="flex gap-2"><Clock3 className="h-4 w-4 text-amber-300"/> Server-controlled timers</p></div></aside>
+ <div className="p-6 sm:p-10"><div className="mb-8"><Gamepad2 className="mb-3 h-8 w-8 text-cyan-200"/><p className="text-[10px] font-bold uppercase tracking-[.22em] text-cyan-200">NIMBUS · Student Arena</p><h2 className="mt-2 text-2xl font-extrabold text-white">Join a competition</h2><p className="mt-2 text-sm text-slate-400">Use the match ID shared by your event host.</p></div><form onSubmit={join} className="space-y-5"><Input label="Match ID" placeholder="Enter match code" value={matchId} onChange={e=>setMatchId(e.target.value.trim())} required minLength={4} maxLength={64}/><Input label="Your name" placeholder="Name shown on the leaderboard" value={displayName} onChange={e=>setDisplayName(e.target.value)} required maxLength={48}/><Input label="7-digit Student ID" placeholder="0000000" value={studentId} onChange={e=>setStudentId(e.target.value.replace(/\D/g,'').slice(0,7))} required inputMode="numeric" pattern="\d{7}" maxLength={7} hint="Enter exactly 7 numeric digits."/><div><label className="mb-2 block text-xs font-semibold uppercase tracking-wider text-slate-300">Team selection <span className="normal-case font-normal text-slate-500">(Tug of War only)</span></label><div className="grid grid-cols-2 gap-3">{(['A','B'] as const).map(t=><button key={t} type="button" onClick={()=>setTeamId(t)} className={['rounded-xl border p-3 text-sm font-bold',teamId===t?'border-amber-300/50 bg-amber-300/10 text-amber-100':'border-white/10 bg-white/[.03] text-slate-400'].join(' ')}>Team {t}</button>)}</div></div>{error&&<Alert>{error}</Alert>}<Button type="submit" size="lg" fullWidth loading={busy} leftIcon={<ArrowRight className="h-4 w-4"/>}>Find match & join</Button></form><p className="mt-5 text-center text-[11px] text-slate-500">No student account required. Your Student ID is used only for this match.</p></div></div>
+ :<div className="space-y-5"><section className="flex flex-wrap items-center justify-between gap-3 rounded-3xl border border-white/10 bg-slate-950/75 p-5"><div><p className="text-[10px] font-bold uppercase tracking-[.2em] text-cyan-200">{gameType==='TUG_OF_WAR'?'Team competition':'Individual competition'}</p><h1 className="mt-1 text-2xl font-black text-white">{matchTitle}</h1><p className="mt-1 text-xs text-slate-500">Welcome, {displayName} · Match {joined.matchId}</p></div><div className="flex items-center gap-2 rounded-full border border-white/10 px-3 py-2 text-xs text-slate-300">{realtime.status==='connected'?<Wifi className="h-4 w-4 text-emerald-300"/>:<WifiOff className="h-4 w-4 text-amber-300"/>}{realtime.status}</div></section>
+ {matchState==='LOBBY'||matchState==='CREATED'?<section className="rounded-3xl border border-cyan-300/20 bg-slate-950/75 p-8 text-center"><Users className="mx-auto h-10 w-10 text-cyan-200"/><h2 className="mt-4 text-2xl font-black text-white">You're in the waiting room</h2><p className="mt-2 text-sm text-slate-400">The host will start the competition. Keep this page open.</p><p className="mt-5 text-xs text-slate-500">Players connected: {participants}</p><Button className="mt-6" onClick={ready} disabled={realtime.status!=='connected'} leftIcon={<CheckCircle2 className="h-4 w-4"/>}>I'm ready</Button></section>
+ :<><div className="grid gap-3 sm:grid-cols-3"><MiniStat label="Status" value={matchState.replaceAll('_',' ')}/><MiniStat label="Question" value={questionCount?Math.min(questionIndex+1,questionCount)+' / '+questionCount:'—'}/><MiniStat label="My rank" value={myRank?'#'+myRank.rank:'—'}/></div>
+ {tugState&&<section className="rounded-2xl border border-amber-300/20 bg-slate-950/75 p-5"><div className="flex justify-between text-sm font-bold text-white"><span>Team A · {tugState.teams.A.playerCount}</span><span>Team B · {tugState.teams.B.playerCount}</span></div><div className="relative mt-5 h-4 rounded-full bg-slate-800"><div className="absolute left-1/2 top-0 h-4 w-1 -translate-x-1/2 bg-white/50"/><div className="absolute top-1/2 h-6 w-6 -translate-y-1/2 rounded-lg border-2 border-amber-100 bg-amber-400 shadow-lg transition-all duration-500" style={{left:`calc(${(tugState.ropePosition+100)/2}% - 12px)`}}/></div><p className="mt-4 text-center text-xs text-slate-400">Leading: {tugState.leadingTeamId==='TIE'?'Tied':`Team ${tugState.leadingTeamId}`}</p></section>}
+ {question&&matchState==='IN_PROGRESS'?<section className="rounded-3xl border border-cyan-300/20 bg-slate-950/80 p-5 sm:p-8"><div className="flex flex-wrap items-center justify-between gap-3"><span className="rounded-full border border-cyan-300/20 bg-cyan-300/10 px-3 py-1 text-[10px] font-bold uppercase tracking-wider text-cyan-200">Question {questionIndex+1}</span>{remaining!==null&&<span className={['flex items-center gap-2 rounded-full px-3 py-2 text-sm font-black tabular-nums',remaining<=10?'bg-rose-400/10 text-rose-200':'bg-white/5 text-white'].join(' ')}><Clock3 className="h-4 w-4"/>{remaining}s</span>}</div><h2 className="mt-6 text-xl font-bold leading-relaxed text-white sm:text-2xl">{question.prompt}</h2><div className="mt-6 grid gap-3 sm:grid-cols-2">{question.options.map((o,i)=><button key={o.optionId} disabled={!!accepted||remaining===0||realtime.status!=='connected'} onClick={()=>submitAnswer(o.optionId)} className={['rounded-2xl border p-4 text-left text-sm font-semibold transition',selectedOption===o.optionId?'border-cyan-300/50 bg-cyan-300/10 text-cyan-100':'border-white/10 bg-white/[.025] text-slate-200 hover:border-cyan-300/30 hover:bg-white/[.05]','disabled:cursor-not-allowed disabled:opacity-60'].join(' ')}><span className="mr-3 inline-grid h-7 w-7 place-items-center rounded-lg bg-white/10 text-xs">{String.fromCharCode(65+i)}</span>{o.label}</button>)}</div>{accepted?<div className="mt-6 rounded-xl border border-emerald-300/20 bg-emerald-300/10 p-4 text-sm text-emerald-100"><CheckCircle2 className="mr-2 inline h-4 w-4"/>Answer received by server. {accepted.isCorrect===undefined?'Your answer is locked in.':accepted.isCorrect?'Correct answer!':'Answer recorded.'}</div>:<p className="mt-5 text-xs text-slate-500">Choose one answer. It is submitted immediately and cannot be changed.</p>}{answerError&&<Alert>{answerError}</Alert>}</section>:<section className="rounded-3xl border border-white/10 bg-slate-950/75 p-8 text-center"><Trophy className="mx-auto h-10 w-10 text-amber-300"/><h2 className="mt-3 text-xl font-black text-white">{matchState==='COMPLETED'?'Competition completed':matchState==='PAUSED'?'Competition paused':matchState==='INTERRUPTED'?'Competition interrupted':'Waiting for the next question'}</h2><p className="mt-2 text-sm text-slate-400">{matchState==='COMPLETED'?(resultsPublished?'The host has published the results.':'The host will publish the final results.'):'Stay connected. The host controls the competition.'}</p></section>}
+ {leaderboard.length>0&&<section className="rounded-3xl border border-white/10 bg-slate-950/75 p-5"><h2 className="mb-4 font-bold text-white">Leaderboard</h2><div className="space-y-2">{leaderboard.slice(0,10).map(p=><div key={p.participantId} className={['flex items-center justify-between rounded-xl border p-3',p.participantId===joined.participantId?'border-cyan-300/30 bg-cyan-300/[.07]':'border-white/10 bg-white/[.025]'].join(' ')}><span className="text-sm text-slate-200"><b className="mr-3 text-cyan-200">#{p.rank}</b>{p.displayName}</span><span className="text-xs font-bold text-white">{p.scoreMilli===null?'—':(p.scoreMilli/1000).toLocaleString()} pts</span></div>)}</div></section>}</>}
+ {realtime.error&&<Alert>{realtime.error}</Alert>}<div className="flex justify-end"><Button variant="secondary" onClick={()=>{realtime.disconnect();setJoined(null);setCredential(null);setQuestion(null);setAccepted(null);}}>Leave arena</Button></div></div>}
+ </div></AppShell>;
 }
+function Alert({children}:{children:string}){return <p role="alert" className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-xs text-rose-200">{children}</p>}
+function MiniStat({label,value}:{label:string;value:string}){return <div className="rounded-xl border border-white/10 bg-slate-950/70 p-4"><p className="text-[10px] uppercase tracking-wider text-slate-500">{label}</p><p className="mt-2 text-lg font-bold text-white">{value}</p></div>}
