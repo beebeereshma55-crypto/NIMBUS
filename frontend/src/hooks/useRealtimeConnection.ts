@@ -15,6 +15,8 @@ export interface UseRealtimeConnectionOptions {
 
 export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
   const clientRef = useRef<NimbusRealtimeClient | null>(null);
+  const credentialRef = useRef(options.credential);
+  credentialRef.current = options.credential;
   const messageHandlerRef = useRef(options.onMessage);
   const credentialHandlerRef = useRef(options.onCredential);
   const [status, setStatus] = useState<RealtimeStatus>('idle');
@@ -27,14 +29,15 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
   }, [options.onMessage, options.onCredential]);
 
   useEffect(() => {
-    if (!options.matchId || !options.credential) {
+    const initialCredential = credentialRef.current;
+    if (!options.matchId || !initialCredential) {
       setStatus('idle');
       return;
     }
 
     const client = new NimbusRealtimeClient({
       matchId: options.matchId,
-      credential: options.credential,
+      credential: initialCredential,
       onStatus: setStatus,
       onMessage: (message) => {
         setLastMessage(message);
@@ -51,7 +54,7 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
       client.close();
       if (clientRef.current === client) clientRef.current = null;
     };
-  }, [options.matchId, options.credential?.type, options.credential?.token]);
+  }, [options.matchId]);
 
   const send = useCallback((message: Parameters<NimbusRealtimeClient['send']>[0]) => {
     return clientRef.current?.send(message) ?? false;
