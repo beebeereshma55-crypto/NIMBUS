@@ -46,6 +46,7 @@ async function createTugMatch(params: {
   basePoints?: number;
   resultRevealPolicy?: 'IMMEDIATE' | 'SCORE_ONLY' | 'AFTER_MATCH_END' | 'AFTER_ADMIN_PUBLISH';
   config?: Record<string, unknown>;
+  mode?: 'COMPETITION' | 'CUSTOM';
 }) {
   const headers = await adminHeaders();
   const res = await SELF.fetch('http://localhost/api/matches', {
@@ -55,7 +56,7 @@ async function createTugMatch(params: {
       requestId: params.requestId,
       title: 'Tug of War Stage 3 Test',
       gameType: 'TUG_OF_WAR',
-      mode: 'COMPETITION',
+      mode: params.mode ?? 'COMPETITION',
       resultRevealPolicy: params.resultRevealPolicy ?? 'AFTER_ADMIN_PUBLISH',
       questions: makeTugQuestions(
         params.questionCount ?? 4,
@@ -231,6 +232,57 @@ describe('Phase 5 Stage 3 — Tug of War GameRoom Integration (Miniflare DO)', (
       command: 'NEXT_QUESTION',
     });
     expect(nextQ.status).toBe(409);
+  });
+
+  it('rejects unique allocation before starting when question count is not divisible by the locked roster', async () => {
+    const { res, headers } = await createTugMatch({
+      requestId: 'req_tug_unique_invalid_01',
+      questionCount: 5,
+      mode: 'CUSTOM',
+      config: { questionDistributionMode: 'UNIQUE_PER_PLAYER' },
+    });
+    expect(res.status).toBe(201);
+    const { match } = (await res.json()) as { match: { matchId: string } };
+    await sendHostCommand(match.matchId, headers, { commandId: 'c_unique_open', command: 'OPEN_LOBBY' });
+    for (const [i, team] of ['A', 'A', 'B', 'B'].entries()) {
+      const joined = await joinPlayer(match.matchId, `Unique ${i}`, `230040${i + 1}`, team as 'A' | 'B');
+      expect(joined.status).toBe(201);
+    }
+    const start = await sendHostCommand(match.matchId, headers, { commandId: 'c_unique_start_invalid', command: 'START_MATCH' });
+    expect(start.status).toBe(409);
+    expect(await start.json()).toMatchObject({
+      error: { code: 'QUESTION_COUNT_NOT_DIVISIBLE' },
+    });
+  });
+
+  it('persists disjoint equal-sized unique allocations at start and exposes the configured mode in snapshots', async () => {
+    const { res, headers } = await createTugMatch({
+      requestId: 'req_tug_unique_valid_01',
+      questionCount: 8,
+      mode: 'CUSTOM',
+      config: { questionDistributionMode: 'UNIQUE_PER_PLAYER' },
+    });
+    expect(res.status).toBe(201);
+    const { match } = (await res.json()) as { match: { matchId: string } };
+    await sendHostCommand(match.matchId, headers, { commandId: 'c_unique_valid_open', command: 'OPEN_LOBBY' });
+    for (const [i, team] of ['A', 'A', 'B', 'B'].entries()) {
+      const joined = await joinPlayer(match.matchId, `Unique ${i}`, `230041${i + 1}`, team as 'A' | 'B');
+      expect(joined.status).toBe(201);
+    }
+    const started = await sendHostCommand(match.matchId, headers, { commandId: 'c_unique_valid_start', command: 'START_MATCH' });
+    expect(started.status).toBe(200);
+    const roomStub = (env as unknown as { GAME_ROOM: DurableObjectNamespace<GameRoom> }).GAME_ROOM.getByName(match.matchId);
+    const snapshot = await roomStub.getEngineSnapshot();
+    expect(snapshot.questionDistributionMode).toBe('UNIQUE_PER_PLAYER');
+    const assignments = await runInDurableObject(roomStub, (_inst, state) =>
+      state.storage.sql.exec<{ participant_id: string; question_order_json: string }>(
+        'SELECT participant_id, question_order_json FROM participants ORDER BY participant_id',
+      ).toArray().map((row) => ({ participantId: row.participant_id, questions: JSON.parse(row.question_order_json!) as string[] })),
+    );
+    expect(assignments).toHaveLength(4);
+    expect(assignments.every((row) => row.questions.length === 2)).toBe(true);
+    const flattened = assignments.flatMap((row) => row.questions);
+    expect(new Set(flattened).size).toBe(8);
   });
 
   it('persists independent shuffled orders at join, keeps order stable across reconnect, and rejects out-of-order, duplicate, and late answers', async () => {
