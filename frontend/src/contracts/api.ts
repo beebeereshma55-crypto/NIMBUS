@@ -150,6 +150,7 @@ export interface PublicMatchStatusResponse {
   readonly mode: GameMode;
   readonly status: MatchStatus;
   readonly questionCount: number;
+  readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
   readonly resultsPublished: boolean;
   readonly resultRevealPolicy: ResultRevealPolicy;
 }
