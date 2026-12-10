@@ -1,0 +1,56 @@
+@import "tailwindcss";
+
+@theme {
+  --color-arena-bg: #070b14;
+  --color-arena-surface: #0d1322;
+  --color-arena-elevated: #131c31;
+  --color-arena-border: #1e293b;
+  --color-arena-cyan: #22d3ee;
+  --color-arena-amber: #f59e0b;
+  --color-arena-emerald: #10b981;
+  --color-arena-rose: #f43f5e;
+  --font-sans: "Inter", "Segoe UI", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", "Fira Code", ui-monospace, SFMono-Regular, Menlo, monospace;
+}
+
+@layer base {
+  html {
+    color-scheme: dark;
+    background-color: var(--color-arena-bg);
+    color: #f1f5f9;
+    font-family: var(--font-sans);
+  }
+
+  body {
+    min-height: 100vh;
+    background-image:
+      radial-gradient(circle at 12% 0%, rgba(34, 211, 238, 0.08), transparent 36%),
+      radial-gradient(circle at 88% 4%, rgba(245, 158, 11, 0.06), transparent 34%),
+      linear-gradient(180deg, #070b14 0%, #090e1a 100%);
+  }
+
+  *:focus-visible {
+    outline: 2px solid #22d3ee;
+    outline-offset: 2px;
+  }
+}
+
+html.reduced-motion *,
+html.reduced-motion *::before,
+html.reduced-motion *::after {
+  animation-duration: 0.001ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.001ms !important;
+  scroll-behavior: auto !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.001ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.001ms !important;
+    scroll-behavior: auto !important;
+  }
+}

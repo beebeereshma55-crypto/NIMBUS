@@ -1,0 +1,13 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" fill="#070b14" />
+  <path
+    d="M156 352V160h46l108 130V160h46v192h-46L202 222v130h-46Z"
+    fill="url(#nimbus-mask)"
+  />
+  <defs>
+    <linearGradient id="nimbus-mask" x1="156" y1="160" x2="356" y2="352" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#22d3ee" />
+      <stop offset="1" stop-color="#f59e0b" />
+    </linearGradient>
+  </defs>
+</svg>

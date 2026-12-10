@@ -1,0 +1,245 @@
+import { z } from 'zod';
+
+/**
+ * Pure browser-safe HTTP request schemas and API contracts matching `worker/src/protocol/http-schemas.ts`
+ * and `worker/src/worker-entry.ts`. Never import Worker runtime or AWS SDK packages here.
+ */
+
+export const SafeIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/);
+export const StudentIdSchema = z
+  .string()
+  .regex(/^\d{7}$/, 'Student ID must be exactly 7 numeric digits');
+
+export const GameTypeSchema = z.enum(['LIVE_QUIZ', 'TUG_OF_WAR']);
+export type GameType = z.infer<typeof GameTypeSchema>;
+
+export const GameModeSchema = z.enum(['COMPETITION', 'CUSTOM']);
+export type GameMode = z.infer<typeof GameModeSchema>;
+
+export const MatchStatusSchema = z.enum([
+  'CREATED',
+  'LOBBY',
+  'IN_PROGRESS',
+  'PAUSED',
+  'INTERRUPTED',
+  'COMPLETED',
+  'CANCELLED',
+]);
+export type MatchStatus = z.infer<typeof MatchStatusSchema>;
+
+export const ResultRevealPolicySchema = z.enum([
+  'IMMEDIATE',
+  'SCORE_ONLY',
+  'AFTER_MATCH_END',
+  'AFTER_ADMIN_PUBLISH',
+]);
+export type ResultRevealPolicy = z.infer<typeof ResultRevealPolicySchema>;
+
+export const HostCommandNameSchema = z.enum([
+  'OPEN_LOBBY',
+  'START_MATCH',
+  'NEXT_QUESTION',
+  'CLOSE_QUESTION',
+  'PAUSE_MATCH',
+  'RESUME_MATCH',
+  'INTERRUPT_MATCH',
+  'RECOVER_MATCH',
+  'END_MATCH',
+  'CANCEL_MATCH',
+  'PUBLISH_RESULTS',
+]);
+export type HostCommandName = z.infer<typeof HostCommandNameSchema>;
+
+export const MatchQuestionSchema = z.object({
+  questionId: SafeIdSchema,
+  orderIndex: z.number().int().min(0).max(10_000),
+  prompt: z.string().min(1).max(4_000),
+  options: z
+    .array(
+      z.object({
+        optionId: z.string().min(1).max(32),
+        label: z.string().min(1).max(1_000),
+      }),
+    )
+    .min(2)
+    .max(8),
+  correctOptionId: z.string().min(1).max(32),
+  explanation: z.string().max(4_000).default(''),
+  timeLimitSec: z.number().int().min(5).max(3600),
+  basePoints: z.number().int().min(0).max(100_000),
+});
+export type MatchQuestionInput = z.infer<typeof MatchQuestionSchema>;
+
+export const CreateMatchRequestSchema = z.object({
+  requestId: SafeIdSchema,
+  title: z.string().min(1).max(160),
+  gameType: GameTypeSchema,
+  mode: GameModeSchema,
+  resultRevealPolicy: ResultRevealPolicySchema.default('AFTER_ADMIN_PUBLISH'),
+  questions: z.array(MatchQuestionSchema).min(1).max(500),
+  config: z
+    .object({
+      defaultRoundGraceMs: z.number().int().min(0).max(5000).optional(),
+      reconnectTokenTtlMs: z.number().int().min(100).max(86_400_000).optional(),
+      sessionTokenTtlMs: z.number().int().min(100).max(86_400_000).optional(),
+      staleInterruptionThresholdMs: z.number().int().min(1_000).max(3_600_000).optional(),
+      unauthHandshakeTimeoutMs: z.number().int().min(100).max(60_000).optional(),
+      leaderboardCoalesceMs: z.number().int().min(0).max(10_000).optional(),
+      maxArchiveAttempts: z.number().int().min(1).max(50).optional(),
+      httpRateLimitMaxRequests: z.number().int().min(1).max(1_000).optional(),
+      httpRateLimitWindowMs: z.number().int().min(100).max(300_000).optional(),
+      officialTimeLimitSec: z.union([z.literal(60), z.literal(120)]).optional(),
+      maxParticipants: z.number().int().min(1).max(2_000).optional(),
+      customConfig: z
+        .object({
+          negativeMarkingMilli: z.number().int().min(0).max(1_000_000).optional(),
+          allowAnswerChange: z.boolean().optional(),
+          allowCustomNavigation: z.boolean().optional(),
+          wholeQuizTimerSec: z.number().int().min(10).max(14_400).optional(),
+          maxParticipants: z.number().int().min(1).max(2_000).optional(),
+        })
+        .optional(),
+    })
+    .optional(),
+});
+export type CreateMatchRequest = z.infer<typeof CreateMatchRequestSchema>;
+
+export const JoinMatchRequestSchema = z.object({
+  displayName: z.string().trim().min(1).max(48),
+  studentId: StudentIdSchema,
+  teamId: z.enum(['A', 'B']).optional(),
+});
+export type JoinMatchRequest = z.infer<typeof JoinMatchRequestSchema>;
+
+export const ReconnectHttpRequestSchema = z.object({
+  reconnectToken: z.string().min(16).max(256),
+});
+export type ReconnectHttpRequest = z.infer<typeof ReconnectHttpRequestSchema>;
+
+export const HostLifecycleCommandSchema = z.object({
+  commandId: SafeIdSchema,
+  command: HostCommandNameSchema,
+  expectedEventSeq: z.number().int().nonnegative().optional(),
+  questionIndex: z.number().int().min(0).optional(),
+  timeLimitSecOverride: z.number().int().min(5).max(3600).optional(),
+  recoveryAction: z.enum(['RESUME_ROUND', 'CLOSE_ROUND_AND_CONTINUE', 'END_MATCH']).optional(),
+  reason: z.string().max(300).optional(),
+  resultRevealPolicy: ResultRevealPolicySchema.optional(),
+});
+export type HostLifecycleCommandRequest = z.infer<typeof HostLifecycleCommandSchema>;
+
+export interface WorkerHealthResponse {
+  readonly ok: boolean;
+  readonly service: string;
+  readonly environment: string;
+  readonly region: string;
+}
+
+export interface ApiErrorEnvelope {
+  readonly error: {
+    readonly code: string;
+    readonly message: string;
+  };
+}
+
+export interface PublicMatchStatusResponse {
+  readonly matchId: string;
+  readonly title: string;
+  readonly gameType: GameType;
+  readonly mode: GameMode;
+  readonly status: MatchStatus;
+  readonly questionCount: number;
+  readonly resultsPublished: boolean;
+  readonly resultRevealPolicy: ResultRevealPolicy;
+}
+
+export interface CoordinatorMatchSummary {
+  readonly matchId: string;
+  readonly title: string;
+  readonly status: MatchStatus;
+  readonly createdByAdminId: string;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+  readonly endedAtMs: number | null;
+}
+
+export interface JoinMatchResponse {
+  readonly matchId: string;
+  readonly participantId: string;
+  readonly sessionId: string;
+  readonly teamId: 'A' | 'B' | null;
+  readonly sessionToken: string;
+  readonly reconnectToken: string;
+  readonly reconnectTokenExpiresAtMs: number;
+}
+
+export interface TugTeamProgressView {
+  readonly teamId: 'A' | 'B';
+  readonly playerCount: number;
+  readonly finishedCount: number;
+  readonly totalScoreMilli: number;
+  readonly aggregateAnswerTimeMs: number;
+  readonly totalCorrect: number;
+  readonly totalWrong: number;
+  readonly totalUnanswered: number;
+  readonly stepsCompleted: number;
+}
+
+export interface TugLiveStateView {
+  readonly teams: {
+    readonly A: TugTeamProgressView;
+    readonly B: TugTeamProgressView;
+  };
+  readonly leadingTeamId: 'A' | 'B' | 'TIE';
+  readonly ropePosition: number;
+  readonly ropeRange: {
+    readonly min: number;
+    readonly center: number;
+    readonly max: number;
+  };
+}
+
+export interface EngineSnapshotView {
+  readonly matchId: string;
+  readonly title: string;
+  readonly gameType: GameType;
+  readonly mode: GameMode;
+  readonly status: MatchStatus;
+  readonly resultRevealPolicy: ResultRevealPolicy;
+  readonly resultsPublished: boolean;
+  readonly publishedVersion: number;
+  readonly eventSeq: number;
+  readonly currentQuestionIndex: number;
+  readonly questionCount: number;
+  readonly interruptedReason: string | null;
+  readonly matchDeadlineAtMs?: number | null;
+  readonly matchRemainingMsOnPause?: number | null;
+  readonly tugState?: TugLiveStateView;
+  readonly activeRound: {
+    readonly questionIndex: number;
+    readonly questionId: string;
+    readonly roundStatus: 'PENDING' | 'ACTIVE' | 'CLOSED';
+    readonly startedAtMs: number | null;
+    readonly deadlineAtMs: number | null;
+    readonly remainingMsOnPause: number | null;
+    readonly roundVersion: number;
+  } | null;
+  readonly serverNowMs: number;
+}
+
+/**
+ * Adapter placeholders for future backend endpoints not yet present in `worker-entry.ts`.
+ * No backend routes are invented or assumed here.
+ */
+export interface AdminTokenSession {
+  readonly bearerToken: string;
+  readonly adminIdLabel?: string;
+}
+
+export interface LocalQuestionPack {
+  readonly packId: string;
+  readonly title: string;
+  readonly topic: string;
+  readonly updatedAtIso: string;
+  readonly questions: readonly MatchQuestionInput[];
+}
