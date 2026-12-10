@@ -73,7 +73,7 @@ export function AdminAccessPage() {
  async function createMatch(e:FormEvent<HTMLFormElement>){e.preventDefault();if(!api)return;setBusy(true);setError('');setNotice('');try{
    const raw=JSON.parse(questionsJson) as MatchQuestionInput[];
    const questions=raw.map((q,i)=>({...q,orderIndex:i,timeLimitSec:gameType==='LIVE_QUIZ'?timer:q.timeLimitSec,basePoints:gameType==='LIVE_QUIZ'?500:q.basePoints}));
-   const payload=CreateMatchRequestSchema.parse({requestId:makeId(),title:title.trim(),gameType,mode:'COMPETITION',resultRevealPolicy:'AFTER_ADMIN_PUBLISH',questions,config:gameType==='LIVE_QUIZ'?{officialTimeLimitSec:timer,maxParticipants:500}:{maxParticipants:10,questionDistributionMode}});
+   const payload=CreateMatchRequestSchema.parse({requestId:makeId(),title:title.trim(),gameType,mode:gameType==='TUG_OF_WAR'&&questionDistributionMode==='UNIQUE_PER_PLAYER'?'CUSTOM':'COMPETITION',resultRevealPolicy:'AFTER_ADMIN_PUBLISH',questions,config:gameType==='LIVE_QUIZ'?{officialTimeLimitSec:timer,maxParticipants:500}:{maxParticipants:10,questionDistributionMode}});
    const result=await api.createMatch(payload) as CreatedMatch;
    await refresh();await openMatch(result.match.matchId);setNotice('Competition created. Open the lobby when you are ready.');setCreating(false);
  }catch(x){setError(x instanceof Error?x.message:'Could not create competition.');}finally{setBusy(false);}}
