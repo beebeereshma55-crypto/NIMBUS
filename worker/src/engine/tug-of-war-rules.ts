@@ -28,6 +28,67 @@ export const TUG_DEFAULT_DISCONNECT_GRACE_MS = 30_000;
 
 export type TugTeamId = 'A' | 'B';
 
+export type TugQuestionDistributionMode = 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+
+/**
+ * Unique allocation changes the official PDF rule (every player answers every question).
+ * It is therefore only valid when the match is explicitly configured in CUSTOM mode.
+ */
+export function validateUniqueAllocationQuestionCount(params: {
+  readonly questionCount: number;
+  readonly playerCount: number;
+}): void {
+  if (!Number.isInteger(params.playerCount) || params.playerCount < 2 || params.playerCount > TUG_MAX_TOTAL_PLAYERS) {
+    throw new RuleValidationError('INVALID_PLAYER_COUNT', 'Unique allocation requires 2–10 joined players', 409);
+  }
+  if (!Number.isInteger(params.questionCount) || params.questionCount < params.playerCount) {
+    throw new RuleValidationError('INSUFFICIENT_QUESTIONS', `Unique allocation requires at least one question per player (players=${params.playerCount}, questions=${params.questionCount})`, 409);
+  }
+  if (params.questionCount % params.playerCount !== 0) {
+    throw new RuleValidationError('QUESTION_COUNT_NOT_DIVISIBLE', `Unique allocation requires the question count (${params.questionCount}) to be an exact multiple of the joined player count (${params.playerCount})`, 409);
+  }
+}
+
+/**
+ * Creates a deterministic, disjoint, equal-sized question partition for a locked roster.
+ * Every question is assigned exactly once. Each player's assigned subset is independently shuffled.
+ * Persist the returned assignments in SQLite before starting the match.
+ */
+export function generateUniqueTugQuestionAllocations(params: {
+  readonly matchId: string;
+  readonly participantIds: readonly string[];
+  readonly orderedQuestionIds: readonly string[];
+}): Record<string, string[]> {
+  validateUniqueAllocationQuestionCount({
+    questionCount: params.orderedQuestionIds.length,
+    playerCount: params.participantIds.length,
+  });
+  if (new Set(params.participantIds).size !== params.participantIds.length) {
+    throw new RuleValidationError('DUPLICATE_PARTICIPANT_ID', 'Participant IDs must be unique for question allocation', 409);
+  }
+  if (new Set(params.orderedQuestionIds).size !== params.orderedQuestionIds.length) {
+    throw new RuleValidationError('DUPLICATE_QUESTION_ID', 'Question IDs must be unique for question allocation', 400);
+  }
+  const participants = [...params.participantIds].sort();
+  const questions = [...params.orderedQuestionIds];
+  const nextRand = createMulberry32(fnv1a32(`${params.matchId}#unique-allocation`));
+  for (let i = questions.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [questions[i], questions[j]] = [questions[j], questions[i]];
+  }
+  const perPlayer = questions.length / participants.length;
+  const result: Record<string, string[]> = {};
+  participants.forEach((participantId, index) => {
+    const assigned = questions.slice(index * perPlayer, (index + 1) * perPlayer);
+    result[participantId] = generateTugParticipantQuestionOrder({
+      matchId: params.matchId,
+      participantId,
+      orderedQuestionIds: assigned,
+    });
+  });
+  return result;
+}
+
 export interface ResolvedTugMatchRules {
   readonly gameType: 'TUG_OF_WAR';
   readonly mode: GameMode;
