@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Activity, ArrowLeft, BookOpen, Clock3, LogOut, Plus, RefreshCw, ShieldCheck, Swords, Trophy } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
 import { Input } from '../components/ui/Input';
@@ -20,6 +20,10 @@ const sampleQuestions: MatchQuestionInput[] = [
 ];
 
 export function AdminAccessPage() {
+ const navigate=useNavigate();
+ const location=useLocation();
+ const returnTo=(location.state as {from?:{pathname?:unknown}}|null)?.from?.pathname;
+ const continueToRequestedPage=()=>{if(typeof returnTo==='string'&&returnTo.startsWith('/')&&!returnTo.startsWith('//'))navigate(returnTo,{replace:true});};
  const [token,setToken]=useState(()=>getAdminToken()??'');
  const [api,setApi]=useState<NimbusApiClient|null>(null);
  const [matches,setMatches]=useState<CoordinatorMatchSummary[]>([]);
@@ -62,7 +66,7 @@ export function AdminAccessPage() {
  },[]);
 
  async function refresh(candidate=api){if(!candidate)return;const r=await candidate.listMatches<CoordinatorMatchSummary>();setMatches(r.matches);}
- async function signIn(e:FormEvent<HTMLFormElement>){e.preventDefault();setBusy(true);setError('');const candidate=new NimbusApiClient({getAccessToken:()=>token});try{await candidate.listMatches<CoordinatorMatchSummary>();saveAdminToken(token);setApi(candidate);await refresh(candidate);}catch(x){setError(x instanceof ApiClientError?x.message:'Could not verify admin access.');}finally{setBusy(false);}}
+ async function signIn(e:FormEvent<HTMLFormElement>){e.preventDefault();setBusy(true);setError('');const candidate=new NimbusApiClient({getAccessToken:()=>token});try{await candidate.listMatches<CoordinatorMatchSummary>();saveAdminToken(token);setApi(candidate);await refresh(candidate);continueToRequestedPage();}catch(x){setError(x instanceof ApiClientError?x.message:'Could not verify admin access.');}finally{setBusy(false);}}
  async function openMatch(id:string){if(!api)return;setBusy(true);setError('');try{const details=await api.matchDetails<MatchDetails>(id);const host=await api.createHostSession<{sessionToken:string}>(id);setSelected(details);setCreating(false);setParticipants([]);setLeaderboard([]);setHostCredential({type:'session',token:host.sessionToken});}catch(x){setError(x instanceof Error?x.message:'Could not load match.');}finally{setBusy(false);}}
  async function refreshSelected(){if(!api||!selected)return;setBusy(true);setError('');try{setSelected(await api.matchDetails<MatchDetails>(selected.engine.matchId));}catch(x){setError(x instanceof Error?x.message:'Could not refresh match status.');}finally{setBusy(false);}}
  async function createMatch(e:FormEvent<HTMLFormElement>){e.preventDefault();if(!api)return;setBusy(true);setError('');setNotice('');try{
