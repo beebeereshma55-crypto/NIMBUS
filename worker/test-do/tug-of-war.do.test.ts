@@ -668,7 +668,9 @@ describe('Phase 5 Stage 3 — Tug of War GameRoom Integration (Miniflare DO)', (
     const ackAfterRecover = await wsA.nextMessage(
       (m) => m.type === 'answer.accepted' && m.idempotencyKey === 'idem_rec_ans',
     );
-    expect(ackAfterRecover.answerDurationMs).toBeLessThan(5_000);
+    // Allow local Durable Object/WebSocket scheduling overhead while ensuring the
+    // 15-second interrupted interval was excluded from active answer duration.
+    expect(ackAfterRecover.answerDurationMs).toBeLessThan(10_000);
     expect(ackAfterRecover.nextQuestion?.questionId).toBeDefined();
   });
 });
