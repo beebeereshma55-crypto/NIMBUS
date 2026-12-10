@@ -229,6 +229,16 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
       `ALTER TABLE match_state ADD COLUMN match_remaining_ms_on_pause INTEGER;`,
     ],
   },
+  {
+    version: 4,
+    description: 'Add Tug of War participant question order, progress, and disconnect grace fields',
+    statements: [
+      `ALTER TABLE participants ADD COLUMN question_order_json TEXT;`,
+      `ALTER TABLE participants ADD COLUMN current_step_index INTEGER NOT NULL DEFAULT 0;`,
+      `ALTER TABLE participants ADD COLUMN current_question_started_at_ms INTEGER;`,
+      `ALTER TABLE participants ADD COLUMN disconnected_at_ms INTEGER;`,
+    ],
+  },
 ];
 
 /**

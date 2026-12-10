@@ -162,6 +162,32 @@ export const ServerPlayerDisconnectedSchema = z.object({
   disconnectedAtMs: z.number().int().nonnegative(),
 });
 
+export const TugTeamProgressSchema = z.object({
+  teamId: z.enum(['A', 'B']),
+  playerCount: z.number().int().nonnegative(),
+  finishedCount: z.number().int().nonnegative(),
+  totalScoreMilli: z.number().int().nonnegative(),
+  aggregateAnswerTimeMs: z.number().int().nonnegative(),
+  totalCorrect: z.number().int().nonnegative(),
+  totalWrong: z.number().int().nonnegative(),
+  totalUnanswered: z.number().int().nonnegative(),
+  stepsCompleted: z.number().int().nonnegative(),
+});
+
+export const TugLiveStateSchema = z.object({
+  teams: z.object({
+    A: TugTeamProgressSchema,
+    B: TugTeamProgressSchema,
+  }),
+  leadingTeamId: z.enum(['A', 'B', 'TIE']),
+  ropePosition: z.number().int().min(-100).max(100),
+  ropeRange: z.object({
+    min: z.number().int(),
+    center: z.number().int(),
+    max: z.number().int(),
+  }),
+});
+
 export const ServerMatchStateSchema = z.object({
   ...BaseEnvelopeFields,
   type: z.literal('match.state'),
@@ -170,6 +196,7 @@ export const ServerMatchStateSchema = z.object({
   currentQuestionIndex: z.number().int(),
   interruptedReason: z.string().nullable(),
   resultsPublished: z.boolean(),
+  tugState: TugLiveStateSchema.optional(),
   serverNowMs: z.number().int().nonnegative(),
 });
 
@@ -196,6 +223,8 @@ export const ServerAnswerAcceptedSchema = z.object({
   duplicate: z.boolean(),
   isCorrect: z.boolean().optional(),
   scoreDeltaMilli: z.number().int().optional(),
+  nextQuestion: PublicQuestionSchema.nullable().optional(),
+  participantCompleted: z.boolean().optional(),
 });
 
 export const ServerAnswerRejectedSchema = z.object({
@@ -229,6 +258,7 @@ export const ServerLeaderboardUpdatedSchema = z.object({
       rank: z.number().int().positive(),
     }),
   ),
+  tugState: TugLiveStateSchema.optional(),
 });
 
 export const ServerReconnectSnapshotSchema = z.object({
@@ -267,6 +297,7 @@ export const ServerReconnectSnapshotSchema = z.object({
       rank: z.number().int().positive(),
     }),
   ),
+  tugState: TugLiveStateSchema.optional(),
   serverNowMs: z.number().int().nonnegative(),
 });
 

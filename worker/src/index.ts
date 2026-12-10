@@ -12,6 +12,7 @@ export * from './auth/admin-auth';
 export * from './engine/types';
 export * from './engine/timing';
 export * from './engine/live-quiz-rules';
+export * from './engine/tug-of-war-rules';
 export * from './engine/sqlite-migrations';
 export * from './protocol/http-schemas';
 export * from './protocol/ws-protocol';

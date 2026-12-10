@@ -124,6 +124,7 @@ export interface EngineSnapshotView {
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;
+  readonly tugState?: TugLiveStateView;
   readonly activeRound: {
     readonly questionIndex: number;
     readonly questionId: string;
@@ -134,4 +135,30 @@ export interface EngineSnapshotView {
     readonly roundVersion: number;
   } | null;
   readonly serverNowMs: number;
+}
+
+export interface TugTeamProgressView {
+  readonly teamId: 'A' | 'B';
+  readonly playerCount: number;
+  readonly finishedCount: number;
+  readonly totalScoreMilli: number;
+  readonly aggregateAnswerTimeMs: number;
+  readonly totalCorrect: number;
+  readonly totalWrong: number;
+  readonly totalUnanswered: number;
+  readonly stepsCompleted: number;
+}
+
+export interface TugLiveStateView {
+  readonly teams: {
+    readonly A: TugTeamProgressView;
+    readonly B: TugTeamProgressView;
+  };
+  readonly leadingTeamId: 'A' | 'B' | 'TIE';
+  readonly ropePosition: number;
+  readonly ropeRange: {
+    readonly min: number;
+    readonly center: number;
+    readonly max: number;
+  };
 }
