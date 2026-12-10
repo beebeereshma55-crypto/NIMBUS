@@ -2995,6 +2995,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       eventSeq: state.event_seq,
       currentQuestionIndex: state.current_question_index,
       questionCount: this.getQuestionCount(),
+      ...(state.game_type === 'TUG_OF_WAR' ? { questionDistributionMode: this.getMatchConfig(state).questionDistributionMode } : {}),
       interruptedReason: state.interrupted_reason,
       matchDeadlineAtMs: state.match_deadline_at_ms,
       matchRemainingMsOnPause: state.match_remaining_ms_on_pause,
