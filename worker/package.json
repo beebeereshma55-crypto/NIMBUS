@@ -12,7 +12,8 @@
     "test:jest": "jest",
     "test:unit": "jest --testPathIgnorePatterns=dynamodb-local.integration.test.ts",
     "test:integration": "jest --testPathPattern=dynamodb-local.integration.test.ts",
-    "test:do": "XDG_CONFIG_HOME=/tmp vitest run"
+    "test:do": "XDG_CONFIG_HOME=/tmp vitest run",
+    "admin:token": "node scripts/generate-admin-token.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-dynamodb": "^3.1188.0",
