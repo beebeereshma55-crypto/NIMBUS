@@ -42,6 +42,17 @@ export const CreateMatchRequestSchema = z.object({
       maxArchiveAttempts: z.number().int().min(1).max(50).optional(),
       httpRateLimitMaxRequests: z.number().int().min(1).max(1_000).optional(),
       httpRateLimitWindowMs: z.number().int().min(100).max(300_000).optional(),
+      officialTimeLimitSec: z.union([z.literal(60), z.literal(120)]).optional(),
+      maxParticipants: z.number().int().min(1).max(2_000).optional(),
+      customConfig: z
+        .object({
+          negativeMarkingMilli: z.number().int().min(0).max(1_000_000).optional(),
+          allowAnswerChange: z.boolean().optional(),
+          allowCustomNavigation: z.boolean().optional(),
+          wholeQuizTimerSec: z.number().int().min(10).max(14_400).optional(),
+          maxParticipants: z.number().int().min(1).max(2_000).optional(),
+        })
+        .optional(),
     })
     .optional(),
 });

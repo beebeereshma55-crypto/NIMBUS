@@ -8,6 +8,18 @@ import { verifyAdminToken } from '../auth/admin-auth';
 import { generateSafeId, generateSecureToken, sha256Hex } from '../auth/tokens';
 import { createWorkerDynamoContext } from '../aws/dynamodb-client';
 import {
+  isAnswerRevealVisibleForPolicy,
+  isScoreVisibleForPolicy,
+  OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
+  resolveLiveQuizMatchRules,
+  RuleValidationError,
+  scoreCustomLiveQuizAnswer,
+  scoreOfficialLiveQuizAnswer,
+  validateHostCommandRules,
+  type CustomQuizRulesConfig,
+  type OfficialLiveQuizTimerSec,
+} from '../engine/live-quiz-rules';
+import {
   GAME_ROOM_MIGRATIONS,
   runSqliteMigrations,
   type SqlStorageLike,
@@ -16,7 +28,6 @@ import {
   assertEventSeqNotStale,
   computeDeadlineMs,
   computeRemainingMs,
-  computeServerDurationMs,
   DEFAULT_DEADLINE_GRACE_MS,
   DEFAULT_RECONNECT_TOKEN_TTL_MS,
   DEFAULT_STALE_INTERRUPTION_THRESHOLD_MS,
@@ -93,6 +104,8 @@ interface MatchStateRow extends Record<string, unknown> {
   config_json: string;
   coordinator_sync_pending: number;
   leaderboard_dirty: number;
+  match_deadline_at_ms: number | null;
+  match_remaining_ms_on_pause: number | null;
 }
 
 interface QuestionRow extends Record<string, unknown> {
@@ -189,6 +202,9 @@ interface MatchConfigJson {
   readonly maxArchiveAttempts: number;
   readonly httpRateLimitMaxRequests: number;
   readonly httpRateLimitWindowMs: number;
+  readonly officialTimeLimitSec: OfficialLiveQuizTimerSec | null;
+  readonly maxParticipants: number;
+  readonly customConfig: CustomQuizRulesConfig;
 }
 
 interface LeaderboardEntryView extends PublicParticipantView {
@@ -274,25 +290,32 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       maxArchiveAttempts: parsed.maxArchiveAttempts ?? DEFAULT_MAX_ARCHIVE_ATTEMPTS,
       httpRateLimitMaxRequests: parsed.httpRateLimitMaxRequests ?? DEFAULT_HTTP_RATE_LIMIT_MAX,
       httpRateLimitWindowMs: parsed.httpRateLimitWindowMs ?? DEFAULT_HTTP_RATE_LIMIT_WINDOW_MS,
+      officialTimeLimitSec: parsed.officialTimeLimitSec ?? null,
+      maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
+      customConfig: parsed.customConfig ?? {
+        negativeMarkingMilli: 0,
+        allowAnswerChange: false,
+        allowCustomNavigation: false,
+        wholeQuizTimerSec: null,
+        maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
+      },
     };
   }
 
   private canRevealScoresToPlayer(state: MatchStateRow): boolean {
-    if (state.result_reveal_policy === 'IMMEDIATE') {
-      return true;
-    }
-    return state.results_published === 1;
+    return isScoreVisibleForPolicy({
+      policy: state.result_reveal_policy,
+      matchStatus: state.status,
+      resultsPublished: state.results_published === 1,
+    });
   }
 
   private canRevealAnswersToPlayer(state: MatchStateRow): boolean {
-    if (state.result_reveal_policy === 'IMMEDIATE') {
-      return true;
-    }
-    return (
-      (state.result_reveal_policy === 'AFTER_MATCH_END' ||
-        state.result_reveal_policy === 'AFTER_ADMIN_PUBLISH') &&
-      state.results_published === 1
-    );
+    return isAnswerRevealVisibleForPolicy({
+      policy: state.result_reveal_policy,
+      matchStatus: state.status,
+      resultsPublished: state.results_published === 1,
+    });
   }
 
   private getActiveRound(): ActiveRoundRow | null {
@@ -306,6 +329,13 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     return this.sql
       .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM match_questions')
       .one().cnt;
+  }
+
+  private computeMatchRemainingMs(state: MatchStateRow, nowMs: number): number | null {
+    if (state.match_deadline_at_ms !== null) {
+      return computeRemainingMs(nowMs, state.match_deadline_at_ms);
+    }
+    return state.match_remaining_ms_on_pause;
   }
 
   private getQuestionByIndex(index: number): QuestionRow | null {
@@ -421,7 +451,11 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     });
   }
 
-  private broadcastLobbySnapshots(state: MatchStateRow, eventSeq: number): void {
+  private broadcastLobbySnapshots(
+    state: MatchStateRow,
+    eventSeq: number,
+    includePlayers = false,
+  ): void {
     const hostParticipants = this.buildPublicParticipants(true);
     this.broadcastMessage(
       {
@@ -436,6 +470,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       'HOST',
     );
 
+    if (!includePlayers) {
+      return;
+    }
+
     const playerParticipants = this.canRevealScoresToPlayer(state)
       ? hostParticipants
       : this.buildPublicParticipants(false);
@@ -447,7 +485,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         type: 'lobby.snapshot',
         eventSeq,
         status: state.status,
-        participants: playerParticipants,
+        participants: playerParticipants.slice(0, MAX_PLAYER_LEADERBOARD_ENTRIES),
       },
       'PLAYER',
     );
@@ -455,7 +493,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
 
   private scheduleLeaderboardCoalesce(nowMs: number, coalesceMs: number): void {
     if (coalesceMs <= 0 || nowMs - this.lastLeaderboardBroadcastAtMs >= coalesceMs) {
-      this.flushCoalescedLeaderboard(nowMs);
+      this.flushCoalescedLeaderboard(nowMs, { includePlayers: false });
       return;
     }
     if (this.leaderboardCoalesceScheduled) {
@@ -468,7 +506,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         setTimeout(() => {
           this.leaderboardCoalesceScheduled = false;
           try {
-            this.flushCoalescedLeaderboard(Date.now());
+            this.flushCoalescedLeaderboard(Date.now(), { includePlayers: false });
           } finally {
             resolve();
           }
@@ -479,13 +517,17 @@ export class GameRoom extends DurableObject<WorkerEnv> {
 
   /**
    * Emits at most one coalesced leaderboard update per window:
-   * full entries to HOST sockets, and policy-gated capped entries to PLAYER sockets.
+   * full entries to HOST sockets, and policy-gated capped entries to PLAYER sockets
+   * (by default only on post-question/post-match flushes, never per answer).
    */
-  public flushCoalescedLeaderboard(nowMs = Date.now()): void {
+  public flushCoalescedLeaderboard(
+    nowMs = Date.now(),
+    options?: { readonly force?: boolean; readonly includePlayers?: boolean },
+  ): void {
     const rows = this.sql
       .exec<MatchStateRow>('SELECT * FROM match_state WHERE id = 1')
       .toArray();
-    if (rows.length === 0 || rows[0].leaderboard_dirty === 0) {
+    if (rows.length === 0 || (!options?.force && rows[0].leaderboard_dirty === 0)) {
       return;
     }
     const state = rows[0];
@@ -506,7 +548,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       'HOST',
     );
 
-    if (this.canRevealScoresToPlayer(state)) {
+    if ((options?.includePlayers ?? true) && this.canRevealScoresToPlayer(state)) {
       this.broadcastMessage(
         {
           protocolVersion: WS_PROTOCOL_VERSION,
@@ -715,7 +757,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     const leaderboard =
       role === 'HOST'
         ? this.buildLeaderboard(true)
-        : revealScores
+        : revealScores && state.status !== 'CREATED' && state.status !== 'LOBBY'
           ? this.buildLeaderboard(true).slice(0, MAX_PLAYER_LEADERBOARD_ENTRIES)
           : [];
 
@@ -777,6 +819,9 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         const round = this.getActiveRound();
         if (round && round.round_status === 'ACTIVE' && round.deadline_at_ms !== null) {
           candidates.push(round.deadline_at_ms);
+        }
+        if (state.match_deadline_at_ms !== null) {
+          candidates.push(state.match_deadline_at_ms);
         }
       }
       if (state.coordinator_sync_pending === 1) {
@@ -866,6 +911,16 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       seenOrderIdx.add(q.orderIndex);
     }
 
+    let resolvedRules;
+    try {
+      resolvedRules = resolveLiveQuizMatchRules(params.payload);
+    } catch (err) {
+      if (err instanceof RuleValidationError) {
+        throw new GameRoomError(err.code, err.message, err.status);
+      }
+      throw err;
+    }
+
     const config: MatchConfigJson = {
       defaultRoundGraceMs: params.payload.config?.defaultRoundGraceMs ?? DEFAULT_DEADLINE_GRACE_MS,
       reconnectTokenTtlMs:
@@ -885,6 +940,9 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         params.payload.config?.httpRateLimitMaxRequests ?? DEFAULT_HTTP_RATE_LIMIT_MAX,
       httpRateLimitWindowMs:
         params.payload.config?.httpRateLimitWindowMs ?? DEFAULT_HTTP_RATE_LIMIT_WINDOW_MS,
+      officialTimeLimitSec: resolvedRules.officialTimeLimitSec,
+      maxParticipants: resolvedRules.maxParticipants,
+      customConfig: resolvedRules.custom,
     };
 
     this.ctx.storage.transactionSync(() => {
@@ -1001,6 +1059,14 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       );
     }
 
+    if (state.game_type === 'LIVE_QUIZ' && parsed.data.teamId !== undefined) {
+      throw new GameRoomError(
+        'VALIDATION_ERROR',
+        'Individual Live Quiz participants must not specify a teamId',
+        400,
+      );
+    }
+
     const config = this.getMatchConfig(state);
     const nowMs = Date.now();
     const participantId = generateSafeId('p', 8);
@@ -1024,6 +1090,17 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         throw new GameRoomError(
           freshState.status === 'CREATED' ? 'REGISTRATION_LOCKED' : 'MATCH_CLOSED',
           `Cannot join match in status "${freshState.status}"`,
+          409,
+        );
+      }
+
+      const currentCount = this.sql
+        .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM participants')
+        .one().cnt;
+      if (currentCount >= config.maxParticipants) {
+        throw new GameRoomError(
+          'MATCH_FULL',
+          `Match has reached maximum participant limit (${config.maxParticipants})`,
           409,
         );
       }
@@ -1122,8 +1199,6 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       },
       'PLAYER',
     );
-
-    this.broadcastLobbySnapshots(state, eventSeq);
 
     return {
       matchId: state.match_id,
@@ -1410,13 +1485,39 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           completedAtMs: number | null;
           serverNowMs: number;
         };
-        return { ...cached, idempotentReplay: true };
+        return {
+          ...cached,
+          idempotentReplay: true as const,
+          flushLeaderboardForce: false,
+          flushLeaderboardPlayers: false,
+        };
       }
 
+      let shouldFlushLeaderboardForce = false;
+      let shouldFlushLeaderboardPlayers = false;
+
       const state = this.getMatchStateOrThrow();
+      const config = this.getMatchConfig(state);
       const seqCheck = assertEventSeqNotStale(state.event_seq, cmd.expectedEventSeq);
       if (!seqCheck.ok) {
         throw new GameRoomError('INVALID_COMMAND_VERSION', seqCheck.reason!, 409);
+      }
+
+      try {
+        validateHostCommandRules({
+          gameType: state.game_type,
+          mode: state.mode,
+          command: cmd.command,
+          currentQuestionIndex: state.current_question_index,
+          questionIndex: cmd.questionIndex,
+          timeLimitSecOverride: cmd.timeLimitSecOverride,
+          allowCustomNavigation: config.customConfig.allowCustomNavigation,
+        });
+      } catch (err) {
+        if (err instanceof RuleValidationError) {
+          throw new GameRoomError(err.code, err.message, err.status);
+        }
+        throw err;
       }
 
       let nextQuestionIndex = state.current_question_index;
@@ -1501,9 +1602,18 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               409,
             );
           }
+          const wholeQuizDeadline =
+            state.mode === 'CUSTOM' && config.customConfig.wholeQuizTimerSec
+              ? computeDeadlineMs(nowMs, config.customConfig.wholeQuizTimerSec)
+              : null;
           this.sql.exec(
-            "UPDATE match_state SET status = 'IN_PROGRESS', started_at_ms = COALESCE(started_at_ms, ?) WHERE id = 1",
+            `UPDATE match_state
+             SET status = 'IN_PROGRESS',
+                 started_at_ms = COALESCE(started_at_ms, ?),
+                 match_deadline_at_ms = COALESCE(match_deadline_at_ms, ?)
+             WHERE id = 1`,
             nowMs,
+            wholeQuizDeadline,
           );
           const initialIndex = cmd.questionIndex ?? 0;
           openRoundAt(initialIndex);
@@ -1524,8 +1634,16 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               "UPDATE active_round SET round_status = 'CLOSED', closed_at_ms = ? WHERE id = 1",
               nowMs,
             );
+            if (state.mode === 'COMPETITION') {
+              this.sql.exec(
+                'UPDATE participants SET unanswered_count = MAX(0, ? - (correct_count + wrong_count))',
+                currentRound.question_index + 1,
+              );
+            }
           }
           shouldFlushLeaderboard = true;
+          shouldFlushLeaderboardForce = true;
+          shouldFlushLeaderboardPlayers = true;
           const target = cmd.questionIndex ?? state.current_question_index + 1;
           openRoundAt(target);
           break;
@@ -1547,8 +1665,16 @@ export class GameRoom extends DurableObject<WorkerEnv> {
             "UPDATE active_round SET round_status = 'CLOSED', closed_at_ms = ? WHERE id = 1",
             nowMs,
           );
+          if (state.mode === 'COMPETITION') {
+            this.sql.exec(
+              'UPDATE participants SET unanswered_count = MAX(0, ? - (correct_count + wrong_count))',
+              round.question_index + 1,
+            );
+          }
           shouldScheduleAlarm = true;
           shouldFlushLeaderboard = true;
+          shouldFlushLeaderboardForce = true;
+          shouldFlushLeaderboardPlayers = true;
           const seq = this.appendEventInTx(
             'timer.sync',
             { questionId: round.question_id, roundStatus: 'CLOSED' },
@@ -1578,9 +1704,11 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               409,
             );
           }
+          const matchRemOnPause = this.computeMatchRemainingMs(state, nowMs);
           this.sql.exec(
-            "UPDATE match_state SET status = 'PAUSED', paused_at_ms = ? WHERE id = 1",
+            "UPDATE match_state SET status = 'PAUSED', paused_at_ms = ?, match_remaining_ms_on_pause = ?, match_deadline_at_ms = NULL WHERE id = 1",
             nowMs,
+            matchRemOnPause,
           );
           const round = this.getActiveRound();
           if (round && round.round_status === 'ACTIVE' && round.deadline_at_ms !== null) {
@@ -1603,9 +1731,27 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               409,
             );
           }
+          const hasWholeQuizTimer =
+            state.mode === 'CUSTOM' && config.customConfig.wholeQuizTimerSec !== null;
+          const resumeMatchRem = this.computeMatchRemainingMs(state, nowMs);
+          if (hasWholeQuizTimer && resumeMatchRem !== null && resumeMatchRem <= 0) {
+            completedAtMs = nowMs;
+            this.completeMatchInTx(nowMs);
+            shouldScheduleAlarm = true;
+            shouldFlushLeaderboard = true;
+            shouldFlushLeaderboardForce = true;
+            shouldFlushLeaderboardPlayers = true;
+            break;
+          }
+          const restoredMatchDeadline =
+            resumeMatchRem !== null && resumeMatchRem > 0 ? nowMs + resumeMatchRem : null;
           this.sql.exec(
-            "UPDATE match_state SET status = 'IN_PROGRESS', paused_at_ms = NULL WHERE id = 1",
+            "UPDATE match_state SET status = 'IN_PROGRESS', paused_at_ms = NULL, match_deadline_at_ms = ?, match_remaining_ms_on_pause = NULL WHERE id = 1",
+            restoredMatchDeadline,
           );
+          if (restoredMatchDeadline !== null) {
+            shouldScheduleAlarm = true;
+          }
           const round = this.getActiveRound();
           if (round && round.round_status === 'ACTIVE') {
             const rem = round.remaining_ms_on_pause ?? 0;
@@ -1673,9 +1819,11 @@ export class GameRoom extends DurableObject<WorkerEnv> {
             );
           }
           const reason = cmd.reason?.trim() || 'HOST_INTERRUPTED';
+          const matchRemOnInterrupt = this.computeMatchRemainingMs(state, nowMs);
           this.sql.exec(
-            "UPDATE match_state SET status = 'INTERRUPTED', interrupted_reason = ? WHERE id = 1",
+            "UPDATE match_state SET status = 'INTERRUPTED', interrupted_reason = ?, match_remaining_ms_on_pause = ?, match_deadline_at_ms = NULL WHERE id = 1",
             reason,
+            matchRemOnInterrupt,
           );
           const round = this.getActiveRound();
           if (round && round.round_status === 'ACTIVE' && round.deadline_at_ms !== null) {
@@ -1699,11 +1847,38 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           }
           const action = cmd.recoveryAction ?? 'RESUME_ROUND';
           const round = this.getActiveRound();
+          const hasWholeQuizTimer =
+            state.mode === 'CUSTOM' && config.customConfig.wholeQuizTimerSec !== null;
+          const recoverMatchRem = this.computeMatchRemainingMs(state, nowMs);
+
+          if (
+            action !== 'END_MATCH' &&
+            hasWholeQuizTimer &&
+            recoverMatchRem !== null &&
+            recoverMatchRem <= 0
+          ) {
+            completedAtMs = nowMs;
+            this.completeMatchInTx(nowMs);
+            shouldScheduleAlarm = true;
+            shouldFlushLeaderboard = true;
+            shouldFlushLeaderboardForce = true;
+            shouldFlushLeaderboardPlayers = true;
+            break;
+          }
+
+          const restoredMatchDeadline =
+            hasWholeQuizTimer && recoverMatchRem !== null && recoverMatchRem > 0
+              ? nowMs + recoverMatchRem
+              : null;
 
           if (action === 'RESUME_ROUND') {
             this.sql.exec(
-              "UPDATE match_state SET status = 'IN_PROGRESS', interrupted_reason = NULL WHERE id = 1",
+              "UPDATE match_state SET status = 'IN_PROGRESS', interrupted_reason = NULL, match_deadline_at_ms = ?, match_remaining_ms_on_pause = NULL WHERE id = 1",
+              restoredMatchDeadline,
             );
+            if (restoredMatchDeadline !== null) {
+              shouldScheduleAlarm = true;
+            }
             if (round && round.round_status === 'ACTIVE') {
               const remMs = cmd.timeLimitSecOverride
                 ? cmd.timeLimitSecOverride * 1000
@@ -1735,8 +1910,12 @@ export class GameRoom extends DurableObject<WorkerEnv> {
             }
           } else if (action === 'CLOSE_ROUND_AND_CONTINUE') {
             this.sql.exec(
-              "UPDATE match_state SET status = 'IN_PROGRESS', interrupted_reason = NULL WHERE id = 1",
+              "UPDATE match_state SET status = 'IN_PROGRESS', interrupted_reason = NULL, match_deadline_at_ms = ?, match_remaining_ms_on_pause = NULL WHERE id = 1",
+              restoredMatchDeadline,
             );
+            if (restoredMatchDeadline !== null) {
+              shouldScheduleAlarm = true;
+            }
             if (round && round.round_status === 'ACTIVE') {
               this.sql.exec(
                 "UPDATE active_round SET round_status = 'CLOSED', closed_at_ms = ?, remaining_ms_on_pause = NULL WHERE id = 1",
@@ -1748,6 +1927,8 @@ export class GameRoom extends DurableObject<WorkerEnv> {
             this.completeMatchInTx(nowMs);
             shouldScheduleAlarm = true;
             shouldFlushLeaderboard = true;
+            shouldFlushLeaderboardForce = true;
+            shouldFlushLeaderboardPlayers = true;
           }
           break;
         }
@@ -1769,6 +1950,8 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           this.completeMatchInTx(nowMs);
           shouldScheduleAlarm = true;
           shouldFlushLeaderboard = true;
+          shouldFlushLeaderboardForce = true;
+          shouldFlushLeaderboardPlayers = true;
           break;
         }
 
@@ -1853,6 +2036,8 @@ export class GameRoom extends DurableObject<WorkerEnv> {
             }
           }
           shouldFlushLeaderboard = true;
+          shouldFlushLeaderboardForce = true;
+          shouldFlushLeaderboardPlayers = true;
           break;
         }
       }
@@ -1904,7 +2089,12 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         nowMs,
       );
 
-      return { ...responseObj, idempotentReplay: false };
+      return {
+        ...responseObj,
+        idempotentReplay: false,
+        flushLeaderboardForce: shouldFlushLeaderboardForce,
+        flushLeaderboardPlayers: shouldFlushLeaderboardPlayers,
+      };
     });
 
     if (shouldScheduleAlarm) {
@@ -1916,21 +2106,34 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     }
 
     if (shouldFlushLeaderboard) {
-      this.flushCoalescedLeaderboard(nowMs);
+      this.flushCoalescedLeaderboard(nowMs, {
+        force: result.flushLeaderboardForce ?? false,
+        includePlayers: result.flushLeaderboardPlayers ?? false,
+      });
     }
+
+    const publicResult = {
+      matchId: result.matchId,
+      status: result.status,
+      eventSeq: result.eventSeq,
+      currentQuestionIndex: result.currentQuestionIndex,
+      completedAtMs: result.completedAtMs,
+      serverNowMs: result.serverNowMs,
+      idempotentReplay: result.idempotentReplay,
+    };
 
     if (shouldFlushOutboxImmediately) {
       this.ctx.waitUntil(this.flushArchiveOutbox().then(() => undefined));
     }
 
-    if (!result.idempotentReplay) {
+    if (!publicResult.idempotentReplay) {
       const synced = await this.syncCoordinatorBestEffort({
-        matchId: result.matchId,
-        status: result.status,
-        updatedAtMs: result.serverNowMs,
+        matchId: publicResult.matchId,
+        status: publicResult.status,
+        updatedAtMs: publicResult.serverNowMs,
         endedAtMs:
-          result.status === 'COMPLETED' || result.status === 'CANCELLED'
-            ? result.completedAtMs ?? result.serverNowMs
+          publicResult.status === 'COMPLETED' || publicResult.status === 'CANCELLED'
+            ? publicResult.completedAtMs ?? publicResult.serverNowMs
             : null,
       });
       if (!synced) {
@@ -1938,13 +2141,30 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       }
     }
 
-    return result;
+    return publicResult;
   }
 
   private completeMatchInTx(nowMs: number): void {
+    const beforeState = this.getMatchStateOrThrow();
+    const autoPublishOnEnd =
+      beforeState.result_reveal_policy === 'AFTER_MATCH_END' && beforeState.results_published === 0;
     this.sql.exec(
-      "UPDATE match_state SET status = 'COMPLETED', completed_at_ms = ?, interrupted_reason = NULL, coordinator_sync_pending = 1 WHERE id = 1",
+      `UPDATE match_state
+       SET status = 'COMPLETED',
+           completed_at_ms = ?,
+           interrupted_reason = NULL,
+           coordinator_sync_pending = 1,
+           match_deadline_at_ms = NULL,
+           match_remaining_ms_on_pause = NULL,
+           results_published = CASE WHEN ? = 1 THEN 1 ELSE results_published END,
+           results_published_at_ms = CASE WHEN ? = 1 THEN COALESCE(results_published_at_ms, ?) ELSE results_published_at_ms END,
+           published_version = CASE WHEN ? = 1 AND published_version = 0 THEN 1 ELSE published_version END
+       WHERE id = 1`,
       nowMs,
+      autoPublishOnEnd ? 1 : 0,
+      autoPublishOnEnd ? 1 : 0,
+      nowMs,
+      autoPublishOnEnd ? 1 : 0,
     );
     const round = this.getActiveRound();
     if (round && round.round_status === 'ACTIVE') {
@@ -2067,6 +2287,19 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       }
 
       if (
+        state.mode === 'CUSTOM' &&
+        state.match_deadline_at_ms !== null &&
+        isDeadlinePassed(nowMs, state.match_deadline_at_ms, config.defaultRoundGraceMs)
+      ) {
+        return {
+          accepted: false as const,
+          eventSeq: state.event_seq,
+          reasonCode: 'ANSWER_DEADLINE_PASSED',
+          message: 'Whole-quiz server deadline has passed',
+        };
+      }
+
+      if (
         round.deadline_at_ms === null ||
         isDeadlinePassed(nowMs, round.deadline_at_ms, config.defaultRoundGraceMs)
       ) {
@@ -2100,7 +2333,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         };
       }
 
-      // 2. Duplicate answer for same (participant, question) with different idempotencyKey
+      // 2. Duplicate answer or isolated Custom Mode answer change check
       const existingAns = this.sql
         .exec<AcceptedAnswerRow>(
           'SELECT * FROM accepted_answers WHERE participant_id = ? AND question_id = ?',
@@ -2108,7 +2341,9 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           params.questionId,
         )
         .toArray();
-      if (existingAns.length > 0) {
+      const canChangeAnswer =
+        state.mode === 'CUSTOM' && config.customConfig.allowAnswerChange && existingAns.length > 0;
+      if (existingAns.length > 0 && !canChangeAnswer) {
         return {
           accepted: false as const,
           eventSeq: state.event_seq,
@@ -2117,47 +2352,105 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         };
       }
 
-      // 3. Server-authoritative timing & primitive delta calculation
-      const isCorrect = params.selectedOptionId === question.correct_option_id;
-      const scoreDeltaMilli = isCorrect ? question.base_points * 1000 : 0;
-      const durationMs = computeServerDurationMs(
-        round.started_at_ms ?? nowMs,
-        nowMs,
-        question.time_limit_sec,
-      );
-      const answerId = generateSafeId('ans', 8);
+      // 3. Server-authoritative scoring: Competition Mode vs isolated Custom Mode
+      const isCorrectRaw = params.selectedOptionId === question.correct_option_id;
+      const scored =
+        state.mode === 'COMPETITION' && state.game_type === 'LIVE_QUIZ'
+          ? scoreOfficialLiveQuizAnswer({
+              isCorrect: isCorrectRaw,
+              serverNowMs: nowMs,
+              deadlineAtMs: round.deadline_at_ms,
+              timeLimitSec: question.time_limit_sec,
+            })
+          : state.mode === 'CUSTOM' && state.game_type === 'LIVE_QUIZ'
+            ? scoreCustomLiveQuizAnswer({
+                isCorrect: isCorrectRaw,
+                serverNowMs: nowMs,
+                deadlineAtMs: round.deadline_at_ms,
+                timeLimitSec: question.time_limit_sec,
+                basePoints: question.base_points,
+                custom: config.customConfig,
+              })
+            : {
+                isCorrect: isCorrectRaw,
+                scoreDeltaMilli: isCorrectRaw ? question.base_points * 1000 : 0,
+                answerDurationMs: Math.max(
+                  0,
+                  Math.round(question.time_limit_sec * 1000) -
+                    computeRemainingMs(nowMs, round.deadline_at_ms),
+                ),
+                remainingWholeSeconds: Math.floor(
+                  computeRemainingMs(nowMs, round.deadline_at_ms) / 1000,
+                ),
+              };
+      const isCorrect = scored.isCorrect;
+      const scoreDeltaMilli = scored.scoreDeltaMilli;
+      const durationMs = scored.answerDurationMs;
 
-      this.sql.exec(
-        `INSERT INTO accepted_answers (
-          answer_id, participant_id, question_id, question_index,
-          selected_option_id, is_correct, score_delta_milli,
-          answer_duration_ms, accepted_at_ms, idempotency_key
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        answerId,
-        params.participantId,
-        params.questionId,
-        question.question_index,
-        params.selectedOptionId,
-        isCorrect ? 1 : 0,
-        scoreDeltaMilli,
-        durationMs,
-        nowMs,
-        params.idempotencyKey,
-      );
+      if (canChangeAnswer) {
+        const prev = existingAns[0];
+        const prevCorrect = prev.is_correct === 1 ? 1 : 0;
+        const prevWrong = prev.is_correct === 0 ? 1 : 0;
+        this.sql.exec(
+          `UPDATE accepted_answers
+           SET selected_option_id = ?, is_correct = ?, score_delta_milli = ?,
+               answer_duration_ms = ?, accepted_at_ms = ?, idempotency_key = ?
+           WHERE answer_id = ?`,
+          params.selectedOptionId,
+          isCorrect ? 1 : 0,
+          scoreDeltaMilli,
+          durationMs,
+          nowMs,
+          params.idempotencyKey,
+          prev.answer_id,
+        );
+        this.sql.exec(
+          `UPDATE participants
+           SET score_milli = score_milli + ?,
+               total_answer_time_ms = total_answer_time_ms + ?,
+               correct_count = correct_count + ?,
+               wrong_count = wrong_count + ?
+           WHERE participant_id = ?`,
+          scoreDeltaMilli - prev.score_delta_milli,
+          durationMs - prev.answer_duration_ms,
+          (isCorrect ? 1 : 0) - prevCorrect,
+          (isCorrect ? 0 : 1) - prevWrong,
+          params.participantId,
+        );
+      } else {
+        const answerId = generateSafeId('ans', 8);
+        this.sql.exec(
+          `INSERT INTO accepted_answers (
+            answer_id, participant_id, question_id, question_index,
+            selected_option_id, is_correct, score_delta_milli,
+            answer_duration_ms, accepted_at_ms, idempotency_key
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          answerId,
+          params.participantId,
+          params.questionId,
+          question.question_index,
+          params.selectedOptionId,
+          isCorrect ? 1 : 0,
+          scoreDeltaMilli,
+          durationMs,
+          nowMs,
+          params.idempotencyKey,
+        );
 
-      this.sql.exec(
-        `UPDATE participants
-         SET score_milli = score_milli + ?,
-             total_answer_time_ms = total_answer_time_ms + ?,
-             correct_count = correct_count + ?,
-             wrong_count = wrong_count + ?
-         WHERE participant_id = ?`,
-        scoreDeltaMilli,
-        durationMs,
-        isCorrect ? 1 : 0,
-        isCorrect ? 0 : 1,
-        params.participantId,
-      );
+        this.sql.exec(
+          `UPDATE participants
+           SET score_milli = score_milli + ?,
+               total_answer_time_ms = total_answer_time_ms + ?,
+               correct_count = correct_count + ?,
+               wrong_count = wrong_count + ?
+           WHERE participant_id = ?`,
+          scoreDeltaMilli,
+          durationMs,
+          isCorrect ? 1 : 0,
+          isCorrect ? 0 : 1,
+          params.participantId,
+        );
+      }
 
       this.sql.exec('UPDATE match_state SET leaderboard_dirty = 1 WHERE id = 1');
 
@@ -2226,6 +2519,8 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       currentQuestionIndex: state.current_question_index,
       questionCount: this.getQuestionCount(),
       interruptedReason: state.interrupted_reason,
+      matchDeadlineAtMs: state.match_deadline_at_ms,
+      matchRemainingMsOnPause: state.match_remaining_ms_on_pause,
       activeRound: round
         ? {
             questionIndex: round.question_index,
@@ -2700,10 +2995,6 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         serverNowMs: nowMs,
       });
       this.sendWs(ws, this.buildReconnectSnapshot(session.role, session.principal_id, nowMs));
-
-      if (session.role === 'PLAYER' && state.status === 'LOBBY') {
-        this.broadcastLobbySnapshots(state, state.event_seq);
-      }
       return;
     }
 
@@ -2980,6 +3271,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     const round = this.getActiveRound();
     let syncNeeded: { status: MatchStatus; endedAtMs?: number | null } | null = null;
     const broadcasts: ServerWsMessage[] = [];
+    let shouldForcePostQuestionLeaderboard = false;
 
     // 1. Close unauthenticated sockets past handshake timeout
     for (const ws of this.ctx.getWebSockets()) {
@@ -3005,8 +3297,38 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     // 2. Reconcile stale connected SQLite flags
     this.reconcileAndGetConnectedPlayers();
 
-    // 3. Enforce active round deadline or mark stale interruption
+    // 3. Enforce Custom Mode whole-quiz timer deadline if set
     if (
+      state.mode === 'CUSTOM' &&
+      state.status === 'IN_PROGRESS' &&
+      state.match_deadline_at_ms !== null &&
+      nowMs >= state.match_deadline_at_ms
+    ) {
+      this.ctx.storage.transactionSync(() => {
+        this.completeMatchInTx(nowMs);
+        const refreshed = this.getMatchStateOrThrow();
+        const seq = this.appendEventInTx(
+          'match.completed',
+          { reason: 'WHOLE_QUIZ_TIMER_EXPIRED' },
+          nowMs,
+        );
+        this.saveRecoverySnapshotInTx(seq, 'COMPLETED', nowMs);
+        syncNeeded = { status: 'COMPLETED', endedAtMs: refreshed.completed_at_ms ?? nowMs };
+        shouldForcePostQuestionLeaderboard = true;
+        broadcasts.push({
+          protocolVersion: WS_PROTOCOL_VERSION,
+          messageId: generateSafeId('msg', 6),
+          matchId: state.match_id,
+          type: 'match.state',
+          eventSeq: seq,
+          status: 'COMPLETED',
+          currentQuestionIndex: refreshed.current_question_index,
+          interruptedReason: null,
+          resultsPublished: refreshed.results_published === 1,
+          serverNowMs: nowMs,
+        });
+      });
+    } else if (
       state.status === 'IN_PROGRESS' &&
       round &&
       round.round_status === 'ACTIVE' &&
@@ -3017,8 +3339,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       this.ctx.storage.transactionSync(() => {
         if (overdueMs > config.staleInterruptionThresholdMs) {
           const rem = Math.max(0, round.remaining_ms_on_pause ?? 0);
+          const matchRemOnInterrupt = this.computeMatchRemainingMs(state, nowMs);
           this.sql.exec(
-            "UPDATE match_state SET status = 'INTERRUPTED', interrupted_reason = 'MISSED_DEADLINE_RECOVERY_REQUIRED', coordinator_sync_pending = 1 WHERE id = 1",
+            "UPDATE match_state SET status = 'INTERRUPTED', interrupted_reason = 'MISSED_DEADLINE_RECOVERY_REQUIRED', coordinator_sync_pending = 1, match_remaining_ms_on_pause = ?, match_deadline_at_ms = NULL WHERE id = 1",
+            matchRemOnInterrupt,
           );
           this.sql.exec(
             'UPDATE active_round SET remaining_ms_on_pause = ?, deadline_at_ms = NULL WHERE id = 1',
@@ -3048,6 +3372,13 @@ export class GameRoom extends DurableObject<WorkerEnv> {
             "UPDATE active_round SET round_status = 'CLOSED', closed_at_ms = ? WHERE id = 1",
             nowMs,
           );
+          if (state.mode === 'COMPETITION') {
+            this.sql.exec(
+              'UPDATE participants SET unanswered_count = MAX(0, ? - (correct_count + wrong_count))',
+              round.question_index + 1,
+            );
+          }
+          shouldForcePostQuestionLeaderboard = true;
           const seq = this.appendEventInTx(
             'timer.expired',
             { questionIndex: round.question_index, questionId: round.question_id },
@@ -3074,7 +3405,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       this.broadcastMessage(msg);
     }
 
-    this.flushCoalescedLeaderboard(nowMs);
+    this.flushCoalescedLeaderboard(nowMs, {
+      force: shouldForcePostQuestionLeaderboard,
+      includePlayers: shouldForcePostQuestionLeaderboard,
+    });
 
     if (syncNeeded || state.coordinator_sync_pending === 1) {
       const latest = this.getMatchStateOrThrow();

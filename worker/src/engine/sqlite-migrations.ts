@@ -221,6 +221,14 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
       `ALTER TABLE archive_outbox ADD COLUMN publish_next_retry_at_ms INTEGER;`,
     ],
   },
+  {
+    version: 3,
+    description: 'Add Custom Mode whole-quiz timer deadline and pause-remaining fields',
+    statements: [
+      `ALTER TABLE match_state ADD COLUMN match_deadline_at_ms INTEGER;`,
+      `ALTER TABLE match_state ADD COLUMN match_remaining_ms_on_pause INTEGER;`,
+    ],
+  },
 ];
 
 /**

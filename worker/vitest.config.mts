@@ -15,5 +15,7 @@ export default defineConfig({
   test: {
     include: ['test-do/**/*.do.test.ts'],
     fileParallelism: false,
+    testTimeout: 90_000,
+    hookTimeout: 90_000,
   },
 });

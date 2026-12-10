@@ -55,6 +55,15 @@ export interface CreateMatchPayload {
     readonly maxArchiveAttempts?: number;
     readonly httpRateLimitMaxRequests?: number;
     readonly httpRateLimitWindowMs?: number;
+    readonly officialTimeLimitSec?: 60 | 120;
+    readonly maxParticipants?: number;
+    readonly customConfig?: {
+      readonly negativeMarkingMilli?: number;
+      readonly allowAnswerChange?: boolean;
+      readonly allowCustomNavigation?: boolean;
+      readonly wholeQuizTimerSec?: number;
+      readonly maxParticipants?: number;
+    };
   };
 }
 
@@ -113,6 +122,8 @@ export interface EngineSnapshotView {
   readonly currentQuestionIndex: number;
   readonly questionCount: number;
   readonly interruptedReason: string | null;
+  readonly matchDeadlineAtMs?: number | null;
+  readonly matchRemainingMsOnPause?: number | null;
   readonly activeRound: {
     readonly questionIndex: number;
     readonly questionId: string;
