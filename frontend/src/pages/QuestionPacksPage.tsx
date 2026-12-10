@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
+import { useEffect, useMemo, useRef, useState, type ChangeEvent } from 'react';
 import { ArrowLeft, Download, FileJson, Plus, Save, Trash2, Upload } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
@@ -7,6 +7,7 @@ import { Input } from '../components/ui/Input';
 import { MatchQuestionSchema, type LocalQuestionPack, type MatchQuestionInput } from '../contracts/api';
 
 const STORAGE_KEY = 'nimbus.question-packs.v1';
+const DRAFT_KEY = 'nimbus.question-pack-draft.v1';
 const makeId = () => crypto.randomUUID();
 const blankQuestion = (index:number):MatchQuestionInput => ({
  questionId: `question_${makeId().replaceAll('-','').slice(0,12)}`,
@@ -14,16 +15,19 @@ const blankQuestion = (index:number):MatchQuestionInput => ({
  correctOptionId:'a',explanation:'',timeLimitSec:60,basePoints:500,
 });
 function readPacks():LocalQuestionPack[]{try{const value=JSON.parse(localStorage.getItem(STORAGE_KEY)||'[]');return Array.isArray(value)?value:[];}catch{return[];}}
+function readDraft():{title:string;topic:string;questions:MatchQuestionInput[]}|null{try{const value=JSON.parse(localStorage.getItem(DRAFT_KEY)||'null');if(!value||typeof value.title!=='string'||typeof value.topic!=='string'||!Array.isArray(value.questions)||value.questions.length<1||value.questions.length>500)return null;return value as {title:string;topic:string;questions:MatchQuestionInput[]};}catch{return null;}}
 export function QuestionPacksPage(){
  const [packs,setPacks]=useState<LocalQuestionPack[]>(readPacks);
+ const initialDraft=useRef(readDraft()).current;
  const [activeId,setActiveId]=useState<string|null>(packs[0]?.packId??null);
- const [title,setTitle]=useState('Untitled question pack');
- const [topic,setTopic]=useState('General');
- const [questions,setQuestions]=useState<MatchQuestionInput[]>([blankQuestion(0)]);
+ const [title,setTitle]=useState(()=>initialDraft?.title??'Untitled question pack');
+ const [topic,setTopic]=useState(()=>initialDraft?.topic??'General');
+ const [questions,setQuestions]=useState<MatchQuestionInput[]>(()=>initialDraft?.questions??[blankQuestion(0)]);
  const [errors,setErrors]=useState<string[]>([]);
  const [notice,setNotice]=useState('');
  const fileRef=useRef<HTMLInputElement>(null);
  const activePack=packs.find(p=>p.packId===activeId)??null;
+ useEffect(()=>{try{localStorage.setItem(DRAFT_KEY,JSON.stringify({title,topic,questions}));}catch{setNotice('Draft could not be saved in this browser. Export JSON to keep a backup.');}},[title,topic,questions]);
  const validCount=useMemo(()=>questions.filter(q=>MatchQuestionSchema.safeParse(q).success).length,[questions]);
  function persist(next:LocalQuestionPack[]){setPacks(next);localStorage.setItem(STORAGE_KEY,JSON.stringify(next));}
  function selectPack(pack:LocalQuestionPack){setActiveId(pack.packId);setTitle(pack.title);setTopic(pack.topic);setQuestions(pack.questions.map(q=>({...q,options:q.options.map(o=>({...o}))})));setErrors([]);setNotice('');}
