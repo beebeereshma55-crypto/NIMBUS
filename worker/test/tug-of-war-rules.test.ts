@@ -5,6 +5,8 @@ import {
   computeTugOfWarOutcome,
   computeTugRopePosition,
   generateTugParticipantQuestionOrder,
+  generateUniqueTugQuestionAllocations,
+  validateUniqueAllocationQuestionCount,
   resolveTugOfWarMatchRules,
   scoreTugOfWarAnswer,
   TUG_ROPE_CENTER,
@@ -128,6 +130,36 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
       submittedQuestionId: wrongQ,
     });
     expect(rejected.ok).toBe(false);
+  });
+
+  test('validates exact divisibility for unique allocation using the final joined roster', () => {
+    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 12, playerCount: 3 })).not.toThrow();
+    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 5 })).not.toThrow();
+    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 3 })).toThrow(/exact multiple/);
+    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 2, playerCount: 3 })).toThrow(/at least one question/);
+    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 1 })).toThrow(/2–10 joined players/);
+  });
+
+  test('allocates every question exactly once with equal counts and stable per-player shuffled order', () => {
+    const participantIds = ['p_a', 'p_b', 'p_c', 'p_d'];
+    const questionIds = Array.from({ length: 20 }, (_, i) => `q_${i + 1}`);
+    const first = generateUniqueTugQuestionAllocations({ matchId: 'm_unique_001', participantIds, orderedQuestionIds: questionIds });
+    const repeat = generateUniqueTugQuestionAllocations({ matchId: 'm_unique_001', participantIds, orderedQuestionIds: questionIds });
+    expect(repeat).toEqual(first);
+    expect(Object.values(first).every((items) => items.length === 5)).toBe(true);
+    const flattened = Object.values(first).flat();
+    expect(flattened).toHaveLength(questionIds.length);
+    expect(new Set(flattened).size).toBe(questionIds.length);
+    expect([...flattened].sort()).toEqual([...questionIds].sort());
+    for (const [id, items] of Object.entries(first)) {
+      expect(items).toEqual(repeat[id]);
+    }
+    expect(() => generateUniqueTugQuestionAllocations({
+      matchId: 'm_unique_002', participantIds, orderedQuestionIds: questionIds.slice(0, 19),
+    })).toThrow(/exact multiple/);
+    expect(() => generateUniqueTugQuestionAllocations({
+      matchId: 'm_unique_003', participantIds: ['p_a', 'p_a'], orderedQuestionIds: questionIds,
+    })).toThrow(/Participant IDs must be unique/);
   });
 
   test('scores correct answers, scores wrong answers zero, bounds duration cleanly', () => {
