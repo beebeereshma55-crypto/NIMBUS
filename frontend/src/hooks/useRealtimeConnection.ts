@@ -54,7 +54,7 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
       client.close();
       if (clientRef.current === client) clientRef.current = null;
     };
-  }, [options.matchId]);
+  }, [options.matchId, Boolean(options.credential)]);
 
   const send = useCallback((message: Parameters<NimbusRealtimeClient['send']>[0]) => {
     return clientRef.current?.send(message) ?? false;

@@ -1,5 +1,5 @@
 import { useState, type FormEvent } from 'react';
-import { Activity, ArrowLeft, ArrowRight, LockKeyhole, LogOut, ShieldCheck, Swords, Trophy } from 'lucide-react';
+import { Activity, ArrowLeft, LockKeyhole, LogOut, ShieldCheck, Swords, Trophy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';

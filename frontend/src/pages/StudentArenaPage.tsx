@@ -1,5 +1,5 @@
 import { useMemo, useState, type FormEvent } from 'react';
-import { Activity, ArrowLeft, ArrowRight, CheckCircle2, Clock3, Gamepad2, LoaderCircle, ShieldCheck, Users, Wifi, WifiOff } from 'lucide-react';
+import { ArrowLeft, ArrowRight, CheckCircle2, Clock3, Gamepad2, ShieldCheck, Wifi, WifiOff } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
