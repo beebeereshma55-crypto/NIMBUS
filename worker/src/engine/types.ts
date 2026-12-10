@@ -122,6 +122,7 @@ export interface EngineSnapshotView {
   readonly eventSeq: number;
   readonly currentQuestionIndex: number;
   readonly questionCount: number;
+  readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;
