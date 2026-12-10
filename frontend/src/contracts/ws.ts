@@ -130,6 +130,8 @@ export const TugLiveStateSchema = z.object({
   }),
 });
 
+export type TugLiveState = z.infer<typeof TugLiveStateSchema>;
+
 export const ServerConnectionAckSchema = z.object({
   ...BaseEnvelopeFields,
   type: z.literal('connection.ack'),
