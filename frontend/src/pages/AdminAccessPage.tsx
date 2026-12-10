@@ -1,4 +1,4 @@
-import { useCallback, useState, type FormEvent, type ReactNode } from 'react';
+import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Activity, ArrowLeft, BookOpen, Clock3, LogOut, Plus, RefreshCw, ShieldCheck, Swords, Trophy } from 'lucide-react';
 import { Link } from 'react-router-dom';
 import { AppShell } from '../components/layout/AppShell';
@@ -8,6 +8,7 @@ import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import { CreateMatchRequestSchema, type CoordinatorMatchSummary, type EngineSnapshotView, type GameType, type MatchQuestionInput } from '../contracts/api';
 import type { PublicParticipant, ServerWsMessage } from '../contracts/ws';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
+import { clearAdminToken, getAdminToken, saveAdminToken } from '../lib/admin-session';
 import type { RealtimeCredential } from '../lib/realtime-client';
 
 type MatchDetails = { registry: CoordinatorMatchSummary; engine: EngineSnapshotView };
@@ -19,7 +20,7 @@ const sampleQuestions: MatchQuestionInput[] = [
 ];
 
 export function AdminAccessPage() {
- const [token,setToken]=useState('');
+ const [token,setToken]=useState(()=>getAdminToken()??'');
  const [api,setApi]=useState<NimbusApiClient|null>(null);
  const [matches,setMatches]=useState<CoordinatorMatchSummary[]>([]);
  const [selected,setSelected]=useState<MatchDetails|null>(null);
@@ -44,8 +45,24 @@ export function AdminAccessPage() {
  },[selected]);
  const hostRealtime=useRealtimeConnection({matchId:selected?.engine.matchId??null,credential:hostCredential,onMessage:handleHostMessage,onCredential:setHostCredential});
 
+ useEffect(()=>{
+   const saved=getAdminToken();
+   if(!saved)return;
+   let cancelled=false;
+   const candidate=new NimbusApiClient({getAccessToken:()=>saved});
+   void candidate.listMatches<CoordinatorMatchSummary>().then(result=>{
+     if(cancelled)return;
+     setApi(candidate);
+     setMatches(result.matches);
+   }).catch(()=>{
+     clearAdminToken();
+     if(!cancelled){setApi(null);setToken('');}
+   });
+   return ()=>{cancelled=true;};
+ },[]);
+
  async function refresh(candidate=api){if(!candidate)return;const r=await candidate.listMatches<CoordinatorMatchSummary>();setMatches(r.matches);}
- async function signIn(e:FormEvent<HTMLFormElement>){e.preventDefault();setBusy(true);setError('');const candidate=new NimbusApiClient({getAccessToken:()=>token});try{await candidate.listMatches<CoordinatorMatchSummary>();setApi(candidate);await refresh(candidate);}catch(x){setError(x instanceof ApiClientError?x.message:'Could not verify admin access.');}finally{setBusy(false);}}
+ async function signIn(e:FormEvent<HTMLFormElement>){e.preventDefault();setBusy(true);setError('');const candidate=new NimbusApiClient({getAccessToken:()=>token});try{await candidate.listMatches<CoordinatorMatchSummary>();saveAdminToken(token);setApi(candidate);await refresh(candidate);}catch(x){setError(x instanceof ApiClientError?x.message:'Could not verify admin access.');}finally{setBusy(false);}}
  async function openMatch(id:string){if(!api)return;setBusy(true);setError('');try{const details=await api.matchDetails<MatchDetails>(id);const host=await api.createHostSession<{sessionToken:string}>(id);setSelected(details);setCreating(false);setParticipants([]);setLeaderboard([]);setHostCredential({type:'session',token:host.sessionToken});}catch(x){setError(x instanceof Error?x.message:'Could not load match.');}finally{setBusy(false);}}
  async function refreshSelected(){if(!api||!selected)return;setBusy(true);setError('');try{setSelected(await api.matchDetails<MatchDetails>(selected.engine.matchId));}catch(x){setError(x instanceof Error?x.message:'Could not refresh match status.');}finally{setBusy(false);}}
  async function createMatch(e:FormEvent<HTMLFormElement>){e.preventDefault();if(!api)return;setBusy(true);setError('');setNotice('');try{
@@ -56,7 +73,7 @@ export function AdminAccessPage() {
    await refresh();await openMatch(result.match.matchId);setNotice('Competition created. Open the lobby when you are ready.');setCreating(false);
  }catch(x){setError(x instanceof Error?x.message:'Could not create competition.');}finally{setBusy(false);}}
  async function command(name:string,recoveryAction?:'RESUME_ROUND'|'CLOSE_ROUND_AND_CONTINUE'|'END_MATCH'){if(!api||!selected)return;setBusy(true);setError('');setNotice('');try{const latest=await api.matchDetails<MatchDetails>(selected.engine.matchId);await api.sendHostCommand(selected.engine.matchId,{commandId:makeId(),command:name,expectedEventSeq:latest.engine.eventSeq,...(recoveryAction?{recoveryAction}:{})});setSelected(await api.matchDetails<MatchDetails>(selected.engine.matchId));await refresh();setNotice(name.replaceAll('_',' ')+' completed.');}catch(x){setError(x instanceof Error?x.message:'Command failed. Refresh and try again.');}finally{setBusy(false);}}
- function signOut(){setApi(null);setToken('');setMatches([]);setSelected(null);setHostCredential(null);setParticipants([]);setLeaderboard([]);setError('');setNotice('');}
+ function signOut(){clearAdminToken();setApi(null);setToken('');setMatches([]);setSelected(null);setHostCredential(null);setParticipants([]);setLeaderboard([]);setError('');setNotice('');}
  return <AppShell><div className="mx-auto max-w-6xl"><Link to="/" className="mb-6 inline-flex items-center gap-2 text-xs font-semibold text-slate-400 hover:text-cyan-200"><ArrowLeft className="h-4 w-4"/> Back to overview</Link>
  {!api?<div className="grid overflow-hidden rounded-[2rem] border border-white/10 bg-slate-950/75 shadow-2xl lg:grid-cols-2"><div className="relative flex min-h-[460px] flex-col justify-between bg-gradient-to-br from-indigo-950 via-slate-950 to-cyan-950/80 p-8 sm:p-10"><div className="auth-orbit"/><div className="relative"><span className="mb-5 inline-flex rounded-full border border-violet-300/20 bg-violet-300/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[.2em] text-violet-200">Restricted operator zone</span><ShieldCheck className="mb-5 h-10 w-10 text-cyan-200"/><h1 className="text-4xl font-black text-white">Command<br/><span className="hero-title-gradient">the arena.</span></h1><p className="mt-4 max-w-sm text-sm leading-6 text-slate-400">Create competitions, manage the lobby, control the live game and publish results.</p></div><p className="text-xs text-slate-500">Server-verified admin access</p></div><div className="flex flex-col justify-center p-6 sm:p-10"><p className="text-[10px] font-bold uppercase tracking-[.22em] text-cyan-200">Admin authentication</p><h2 className="mt-2 text-2xl font-extrabold text-white">Secure sign in</h2><p className="mt-2 text-sm text-slate-400">Enter the admin access token supplied by the project operator.</p><form onSubmit={signIn} className="mt-8 space-y-5"><Input label="Admin access token" type="password" autoComplete="current-password" placeholder="Paste your admin token" value={token} onChange={e=>setToken(e.target.value)} required minLength={16}/>{error&&<Alert>{error}</Alert>}<Button type="submit" size="lg" fullWidth loading={busy}>Verify & enter console</Button></form><p className="mt-5 text-xs leading-5 text-slate-500">The token stays in page memory and is not saved to browser storage.</p></div></div>
  :<div className="space-y-6"><section className="flex flex-wrap items-center justify-between gap-4 rounded-3xl border border-white/10 bg-slate-950/75 p-6"><div><span className="text-[10px] font-bold uppercase tracking-[.2em] text-emerald-200">Access verified</span><h1 className="mt-2 text-3xl font-black text-white">Admin console</h1><p className="mt-2 text-sm text-slate-400">Competition management and live controls.</p></div><div className="flex flex-wrap gap-2"><Link to="/questions"><Button variant="secondary" leftIcon={<BookOpen className="h-4 w-4"/>}>Question library</Button></Link><Button variant="secondary" onClick={()=>void refresh()} disabled={busy} leftIcon={<RefreshCw className="h-4 w-4"/>}>Refresh</Button><Button variant="secondary" onClick={signOut} leftIcon={<LogOut className="h-4 w-4"/>}>Sign out</Button></div></section>
