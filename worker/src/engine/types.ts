@@ -57,6 +57,7 @@ export interface CreateMatchPayload {
     readonly httpRateLimitWindowMs?: number;
     readonly officialTimeLimitSec?: 60 | 120;
     readonly maxParticipants?: number;
+    readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
     readonly customConfig?: {
       readonly negativeMarkingMilli?: number;
       readonly allowAnswerChange?: boolean;
