@@ -1,7 +1,7 @@
 import { useEffect, useState, type ReactNode } from 'react';
 import { Navigate } from 'react-router-dom';
-import { NimbusApiClient } from '../lib/api-client';
-import { clearAdminToken, getAdminToken } from '../lib/admin-session';
+import { NimbusApiClient } from '../../lib/api-client';
+import { clearAdminToken, getAdminToken } from '../../lib/admin-session';
 
 export function RequireAdmin({ children }: { children: ReactNode }) {
   const [status, setStatus] = useState<'checking' | 'allowed' | 'denied'>('checking');
