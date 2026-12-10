@@ -19,23 +19,23 @@ export function StudentArenaPage() {
  const [participants,setParticipants]=useState(0);const [matchTitle,setMatchTitle]=useState('');const [gameType,setGameType]=useState<'LIVE_QUIZ'|'TUG_OF_WAR'|null>(null);const [matchState,setMatchState]=useState('LOBBY');
  const [question,setQuestion]=useState<PublicQuestion|null>(null);const [questionIndex,setQuestionIndex]=useState(0);const [questionCount,setQuestionCount]=useState(0);const [deadline,setDeadline]=useState<number|null>(null);const [now,setNow]=useState(Date.now());
  const [selectedOption,setSelectedOption]=useState('');const [accepted,setAccepted]=useState<AcceptedAnswer|null>(null);const [answerError,setAnswerError]=useState('');
- const [leaderboard,setLeaderboard]=useState<LeaderboardEntry[]>([]);const [tugState,setTugState]=useState<TugLiveState|null>(null);const [completed,setCompleted]=useState(false);const [resultsPublished,setResultsPublished]=useState(false);
+ const [leaderboard,setLeaderboard]=useState<LeaderboardEntry[]>([]);const [tugState,setTugState]=useState<TugLiveState|null>(null);const [resultsPublished,setResultsPublished]=useState(false);
  const [busy,setBusy]=useState(false);const [error,setError]=useState('');
  const api=useMemo(()=>new NimbusApiClient(),[]);
  const onMessage=(m:ServerWsMessage)=>{
   if(m.type==='lobby.snapshot'){setParticipants(m.participants.length);setMatchState(m.status);}
   if(m.type==='player.joined')setParticipants(n=>n+1);
   if(m.type==='match.state'){setMatchState(m.status);setQuestionIndex(m.currentQuestionIndex);setResultsPublished(m.resultsPublished);if(m.tugState)setTugState(m.tugState);}
-  if(m.type==='question.delivered'){setQuestion(m.question);setQuestionIndex(m.question.questionIndex);setDeadline(m.deadlineAtMs);setSelectedOption('');setAccepted(null);setAnswerError('');setCompleted(false);}
+  if(m.type==='question.delivered'){setQuestion(m.question);setQuestionIndex(m.question.questionIndex);setDeadline(m.deadlineAtMs);setSelectedOption('');setAccepted(null);setAnswerError('');}
   if(m.type==='timer.sync'){setDeadline(m.deadlineAtMs);if(m.roundStatus==='CLOSED')setDeadline(null);}
-  if(m.type==='answer.accepted'){setAccepted({questionId:m.questionId,selectedOptionId:m.selectedOptionId,isCorrect:m.isCorrect,scoreDeltaMilli:m.scoreDeltaMilli,answerDurationMs:m.answerDurationMs});setSelectedOption(m.selectedOptionId);if(m.participantCompleted)setCompleted(true);}
+  if(m.type==='answer.accepted'){setAccepted({questionId:m.questionId,selectedOptionId:m.selectedOptionId,isCorrect:m.isCorrect,scoreDeltaMilli:m.scoreDeltaMilli,answerDurationMs:m.answerDurationMs});setSelectedOption(m.selectedOptionId);}
   if(m.type==='answer.rejected'){setAnswerError(m.message);}
   if(m.type==='leaderboard.updated'){setLeaderboard(m.entries);if(m.tugState)setTugState(m.tugState);}
   if(m.type==='reconnect.snapshot'){
    setMatchState(m.matchStatus);setQuestion(m.currentQuestion);setResultsPublished(m.resultsPublished);setLeaderboard(m.leaderboard);if(m.tugState)setTugState(m.tugState);
    if(m.activeRound){setQuestionIndex(m.activeRound.questionIndex);setDeadline(m.activeRound.deadlineAtMs);if(m.activeRound.roundStatus!=='ACTIVE')setDeadline(null);}
    if(m.myAcceptedAnswerForActiveRound)setAccepted({questionId:m.myAcceptedAnswerForActiveRound.questionId,selectedOptionId:m.myAcceptedAnswerForActiveRound.selectedOptionId,isCorrect:m.myAcceptedAnswerForActiveRound.isCorrect,scoreDeltaMilli:m.myAcceptedAnswerForActiveRound.scoreDeltaMilli,answerDurationMs:m.myAcceptedAnswerForActiveRound.answerDurationMs});
-   if(m.myParticipant){setCompleted(m.myParticipant.unansweredCount!==null&&m.myParticipant.unansweredCount>0&&m.matchStatus==='COMPLETED');}
+   if(m.myParticipant){}
   }
  };
  const realtime=useRealtimeConnection({matchId:joined?.matchId??null,credential,onMessage,onCredential:setCredential});
