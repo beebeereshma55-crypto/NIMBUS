@@ -1,13 +1,14 @@
 import type { GameMode, GameType, MatchStatus } from '../../contracts/api';
 
-type BadgeTone = 'neutral' | 'cyan' | 'amber' | 'emerald' | 'rose';
+type BadgeTone = 'neutral' | 'cyan' | 'amber' | 'emerald' | 'rose' | 'violet';
 
-const TONE_CLASSES: Record<BadgeTone, string> = {
-  neutral: 'bg-slate-800/90 text-slate-300 border-slate-700',
-  cyan: 'bg-cyan-500/15 text-cyan-300 border-cyan-500/35',
-  amber: 'bg-amber-500/15 text-amber-300 border-amber-500/35',
-  emerald: 'bg-emerald-500/15 text-emerald-300 border-emerald-500/35',
-  rose: 'bg-rose-500/15 text-rose-300 border-rose-500/35',
+const TONE_TEXT: Record<BadgeTone, string> = {
+  neutral: 'text-slate-300',
+  cyan: 'text-cyan-300',
+  amber: 'text-amber-300',
+  emerald: 'text-emerald-300',
+  rose: 'text-rose-300',
+  violet: 'text-violet-300',
 };
 
 const MATCH_STATUS_TONE: Record<MatchStatus, BadgeTone> = {
@@ -16,7 +17,7 @@ const MATCH_STATUS_TONE: Record<MatchStatus, BadgeTone> = {
   IN_PROGRESS: 'emerald',
   PAUSED: 'amber',
   INTERRUPTED: 'rose',
-  COMPLETED: 'neutral',
+  COMPLETED: 'violet',
   CANCELLED: 'rose',
 };
 
@@ -24,35 +25,49 @@ export interface StatusBadgeProps {
   readonly label: string;
   readonly tone?: BadgeTone;
   readonly status?: MatchStatus;
-  readonly pulse?: boolean;
+  readonly liveDot?: boolean;
 }
 
-export function StatusBadge({ label, tone, status, pulse = false }: StatusBadgeProps) {
+/**
+ * Clean unboxed metadata/status indicator using typography rather than pill capsules.
+ * Status dots are strictly reserved for genuine live connection/match telemetry.
+ */
+export function StatusBadge({ label, tone, status, liveDot = false }: StatusBadgeProps) {
   const resolvedTone = tone ?? (status ? MATCH_STATUS_TONE[status] : 'neutral');
 
   return (
     <span
       className={[
-        'inline-flex items-center gap-1.5 rounded-full border px-2.5 py-0.5 text-[11px] font-semibold uppercase tracking-wider',
-        TONE_CLASSES[resolvedTone],
+        'inline-flex items-center gap-2 whitespace-nowrap text-xs font-semibold tracking-wide',
+        TONE_TEXT[resolvedTone],
       ].join(' ')}
     >
-      {pulse ? (
-        <span aria-hidden="true" className="h-1.5 w-1.5 rounded-full bg-current animate-pulse" />
+      {liveDot ? (
+        <span aria-hidden="true" className="h-2 w-2 shrink-0 rounded-full bg-current" />
       ) : null}
       <span>{label}</span>
     </span>
   );
 }
 
-export function MatchTypeBadge({ gameType, mode }: { readonly gameType: GameType; readonly mode: GameMode }) {
+export function MatchTypeBadge({
+  gameType,
+  mode,
+}: {
+  readonly gameType: GameType;
+  readonly mode: GameMode;
+}) {
   return (
-    <div className="inline-flex items-center gap-1.5">
-      <StatusBadge
-        label={gameType === 'TUG_OF_WAR' ? 'Tug of War' : 'Live Quiz'}
-        tone={gameType === 'TUG_OF_WAR' ? 'amber' : 'cyan'}
-      />
-      <StatusBadge label={mode === 'COMPETITION' ? 'Official' : 'Custom'} tone="neutral" />
+    <div className="inline-flex items-center gap-2 text-xs font-semibold">
+      <span className={gameType === 'TUG_OF_WAR' ? 'text-amber-300' : 'text-cyan-300'}>
+        {gameType === 'TUG_OF_WAR' ? 'Tug of War' : 'Live Quiz'}
+      </span>
+      <span aria-hidden="true" className="text-slate-600">
+        ·
+      </span>
+      <span className={mode === 'COMPETITION' ? 'text-slate-300' : 'text-violet-300'}>
+        {mode === 'COMPETITION' ? 'Competition Mode' : 'Custom Mode'}
+      </span>
     </div>
   );
 }

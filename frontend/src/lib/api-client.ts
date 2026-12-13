@@ -76,10 +76,14 @@ export class NimbusApiClient {
 
     if (!response.ok) {
       const envelope = payload as Partial<ApiErrorEnvelope> | null;
+      const fallbackMessage =
+        response.status >= 500
+          ? `Could not reach the NIMBUS competition server (${response.status}). Check that the Worker backend is running.`
+          : `Request failed (${response.status}).`;
       throw new ApiClientError(
-        envelope?.error?.message ?? `Request failed (${response.status}).`,
+        envelope?.error?.message ?? fallbackMessage,
         response.status,
-        envelope?.error?.code ?? 'HTTP_ERROR',
+        envelope?.error?.code ?? (response.status >= 500 ? 'SERVER_UNAVAILABLE' : 'HTTP_ERROR'),
       );
     }
 
@@ -143,8 +147,21 @@ export class NimbusApiClient {
     );
   }
 
-  archiveStatus<T = unknown>(matchId: string): Promise<T> {
+  archiveStatus<T = { outbox: import('../contracts/api').ArchiveOutboxRecord | null }>(
+    matchId: string,
+  ): Promise<T> {
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/archive-status`, {}, true);
+  }
+
+  revokeSession<T = import('../contracts/api').RevokeSessionResponse>(
+    matchId: string,
+    input: import('../contracts/api').RevokeSessionRequest,
+  ): Promise<T> {
+    return this.request(
+      `/api/matches/${encodeURIComponent(matchId)}/sessions/revoke`,
+      { method: 'POST', body: JSON.stringify(input) },
+      true,
+    );
   }
 }
 

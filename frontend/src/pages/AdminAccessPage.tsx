@@ -1,93 +1,1887 @@
-import { useCallback, useEffect, useState, type FormEvent, type ReactNode } from 'react';
-import { Activity, ArrowLeft, BookOpen, Clock3, LogOut, Plus, RefreshCw, ShieldCheck, Swords, Trophy } from 'lucide-react';
+import {
+  Activity,
+  AlertTriangle,
+  Archive,
+  ArrowLeft,
+  BookOpen,
+  CheckCircle2,
+  Clock3,
+  Database,
+  LayoutDashboard,
+  Lock,
+  LogOut,
+  MonitorPlay,
+  PlayCircle,
+  Plus,
+  RefreshCw,
+  Search,
+  ShieldAlert,
+  ShieldCheck,
+  Sliders,
+  Swords,
+  Trophy,
+  Unlock,
+  UserX,
+  Users,
+} from 'lucide-react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { QuestionBankWorkspace } from '../components/admin/QuestionBankWorkspace';
+import { LeaderboardTable } from '../components/arena/LeaderboardTable';
+import { QrCodeCard } from '../components/arena/QrCodeCard';
+import { TugOfWarRope3D } from '../components/arena/TugOfWarRope3D';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
+import { ConnectionStatus, type ConnectionHealthState } from '../components/ui/ConnectionStatus';
 import { Input } from '../components/ui/Input';
-import { ApiClientError, NimbusApiClient } from '../lib/api-client';
-import { CreateMatchRequestSchema, type CoordinatorMatchSummary, type EngineSnapshotView, type GameType, type MatchQuestionInput } from '../contracts/api';
-import type { PublicParticipant, ServerWsMessage } from '../contracts/ws';
+import { StatusBadge } from '../components/ui/StatusBadge';
+import type {
+  ArchiveOutboxRecord,
+  CoordinatorMatchSummary,
+  EngineSnapshotView,
+  GameMode,
+  GameType,
+  HostCommandName,
+  LocalQuestionPack,
+  MatchQuestionInput,
+  ResultRevealPolicy,
+} from '../contracts/api';
+import type { LeaderboardEntry, PublicParticipant, ServerWsMessage } from '../contracts/ws';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
 import { clearAdminToken, getAdminToken, saveAdminToken } from '../lib/admin-session';
+import { ApiClientError, NimbusApiClient } from '../lib/api-client';
+import {
+  buildCreateMatchPayload,
+  buildJoinLink,
+  formatMatchStatus,
+  formatRevealPolicy,
+  getAvailableHostCommands,
+  type HostControlDefinition,
+} from '../lib/match-rules';
+import { STARTER_QUESTIONS, readStoredQuestionPacks } from '../lib/question-packs-store';
 import type { RealtimeCredential } from '../lib/realtime-client';
 
-type MatchDetails = { registry: CoordinatorMatchSummary; engine: EngineSnapshotView };
-type CreatedMatch = { match: { matchId: string }; };
-const makeId = () => crypto.randomUUID();
-const sampleQuestions: MatchQuestionInput[] = [
- {questionId:'question_001',orderIndex:0,prompt:'Which planet is known as the Red Planet?',options:[{optionId:'a',label:'Venus'},{optionId:'b',label:'Mars'},{optionId:'c',label:'Jupiter'},{optionId:'d',label:'Mercury'}],correctOptionId:'b',explanation:'Mars is known as the Red Planet.',timeLimitSec:60,basePoints:500},
- {questionId:'question_002',orderIndex:1,prompt:'What is the chemical symbol for water?',options:[{optionId:'a',label:'CO2'},{optionId:'b',label:'O2'},{optionId:'c',label:'H2O'},{optionId:'d',label:'NaCl'}],correctOptionId:'c',explanation:'Water is H2O.',timeLimitSec:60,basePoints:500},
-];
+type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'archive';
+
+interface MatchDetails {
+  readonly registry: CoordinatorMatchSummary;
+  readonly engine: EngineSnapshotView;
+}
+
+interface CreatedMatchResponse {
+  readonly match: { readonly matchId: string };
+}
+
+function makeSafeId(): string {
+  return crypto.randomUUID().replaceAll('-', '').slice(0, 20);
+}
+
+function mapConnectionState(status: string): ConnectionHealthState {
+  switch (status) {
+    case 'connected':
+      return 'CONNECTED';
+    case 'connecting':
+    case 'authenticating':
+      return 'CONNECTING';
+    case 'reconnecting':
+      return 'RECONNECTING';
+    case 'error':
+      return 'ERROR';
+    case 'closed':
+      return 'OFFLINE';
+    default:
+      return 'READY';
+  }
+}
+
+function formatTimestamp(ms: number | null | undefined): string {
+  if (!ms) return '—';
+  try {
+    return new Date(ms).toLocaleString();
+  } catch {
+    return '—';
+  }
+}
 
 export function AdminAccessPage() {
- const navigate=useNavigate();
- const location=useLocation();
- const returnTo=(location.state as {from?:{pathname?:unknown}}|null)?.from?.pathname;
- const continueToRequestedPage=()=>{if(typeof returnTo==='string'&&returnTo.startsWith('/')&&!returnTo.startsWith('//'))navigate(returnTo,{replace:true});};
- const [token,setToken]=useState(()=>getAdminToken()??'');
- const [api,setApi]=useState<NimbusApiClient|null>(null);
- const [matches,setMatches]=useState<CoordinatorMatchSummary[]>([]);
- const [selected,setSelected]=useState<MatchDetails|null>(null);
- const [title,setTitle]=useState('NIMBUS Live Competition');
- const [gameType,setGameType]=useState<GameType>('LIVE_QUIZ');
- const [timer,setTimer]=useState<60|120>(60);
- const [questionDistributionMode,setQuestionDistributionMode]=useState<'SHARED_SET'|'UNIQUE_PER_PLAYER'>('SHARED_SET');
- const [questionsJson,setQuestionsJson]=useState(JSON.stringify(sampleQuestions,null,2));
- const [creating,setCreating]=useState(false);
- const [busy,setBusy]=useState(false);
- const [error,setError]=useState('');
- const [notice,setNotice]=useState('');
- const [hostCredential,setHostCredential]=useState<RealtimeCredential|null>(null);
- const [participants,setParticipants]=useState<PublicParticipant[]>([]);
- const [leaderboard,setLeaderboard]=useState<{rank:number;displayName:string;scoreMilli:number|null;connected:boolean}[]>([]);
- const handleHostMessage=useCallback((message:ServerWsMessage)=>{
-   if(message.type==='lobby.snapshot') setParticipants(message.participants);
-   if(message.type==='player.joined') setParticipants(current=>[...current.filter(p=>p.participantId!==message.participant.participantId),message.participant]);
-   if(message.type==='player.disconnected') setParticipants(current=>current.map(p=>p.participantId===message.participantId?{...p,connected:false}:p));
-   if(message.type==='leaderboard.updated') { setLeaderboard(message.entries.map(e=>({rank:e.rank,displayName:e.displayName,scoreMilli:e.scoreMilli,connected:e.connected}))); if(message.tugState&&selected) setSelected(current=>current?{...current,engine:{...current.engine,tugState:message.tugState}}:current); }
-   if(message.type==='reconnect.snapshot') { setParticipants(message.leaderboard.map(({rank: _rank,...p})=>p)); setLeaderboard(message.leaderboard.map(e=>({rank:e.rank,displayName:e.displayName,scoreMilli:e.scoreMilli,connected:e.connected}))); }
-   if(message.type==='match.state') setSelected(current=>current?{...current,engine:{...current.engine,status:message.status,currentQuestionIndex:message.currentQuestionIndex,resultsPublished:message.resultsPublished,...(message.tugState?{tugState:message.tugState}:{})}}:current);
- },[selected]);
- const hostRealtime=useRealtimeConnection({matchId:selected?.engine.matchId??null,credential:hostCredential,onMessage:handleHostMessage,onCredential:setHostCredential});
+  const navigate = useNavigate();
+  const location = useLocation();
+  const returnTo = (location.state as { from?: { pathname?: unknown } } | null)?.from?.pathname;
 
- useEffect(()=>{
-   const saved=getAdminToken();
-   if(!saved)return;
-   let cancelled=false;
-   const candidate=new NimbusApiClient({getAccessToken:()=>saved});
-   void candidate.listMatches<CoordinatorMatchSummary>().then(result=>{
-     if(cancelled)return;
-     setApi(candidate);
-     setMatches(result.matches);
-   }).catch(()=>{
-     clearAdminToken();
-     if(!cancelled){setApi(null);setToken('');}
-   });
-   return ()=>{cancelled=true;};
- },[]);
+  const [tokenInput, setTokenInput] = useState(() => getAdminToken() ?? '');
+  const [api, setApi] = useState<NimbusApiClient | null>(null);
+  const [activeTab, setActiveTab] = useState<AdminTab>('overview');
 
- async function refresh(candidate=api){if(!candidate)return;const r=await candidate.listMatches<CoordinatorMatchSummary>();setMatches(r.matches);}
- async function signIn(e:FormEvent<HTMLFormElement>){e.preventDefault();setBusy(true);setError('');const candidate=new NimbusApiClient({getAccessToken:()=>token});try{await candidate.listMatches<CoordinatorMatchSummary>();saveAdminToken(token);setApi(candidate);await refresh(candidate);continueToRequestedPage();}catch(x){setError(x instanceof ApiClientError?x.message:'Could not verify admin access.');}finally{setBusy(false);}}
- async function openMatch(id:string){if(!api)return;setBusy(true);setError('');try{const details=await api.matchDetails<MatchDetails>(id);const host=await api.createHostSession<{sessionToken:string}>(id);setSelected(details);setCreating(false);setParticipants([]);setLeaderboard([]);setHostCredential({type:'session',token:host.sessionToken});}catch(x){setError(x instanceof Error?x.message:'Could not load match.');}finally{setBusy(false);}}
- async function refreshSelected(){if(!api||!selected)return;setBusy(true);setError('');try{setSelected(await api.matchDetails<MatchDetails>(selected.engine.matchId));}catch(x){setError(x instanceof Error?x.message:'Could not refresh match status.');}finally{setBusy(false);}}
- async function createMatch(e:FormEvent<HTMLFormElement>){e.preventDefault();if(!api)return;setBusy(true);setError('');setNotice('');try{
-   const raw=JSON.parse(questionsJson) as MatchQuestionInput[];
-   const questions=raw.map((q,i)=>({...q,orderIndex:i,timeLimitSec:gameType==='LIVE_QUIZ'?timer:q.timeLimitSec,basePoints:gameType==='LIVE_QUIZ'?500:q.basePoints}));
-   const payload=CreateMatchRequestSchema.parse({requestId:makeId(),title:title.trim(),gameType,mode:gameType==='TUG_OF_WAR'&&questionDistributionMode==='UNIQUE_PER_PLAYER'?'CUSTOM':'COMPETITION',resultRevealPolicy:'AFTER_ADMIN_PUBLISH',questions,config:gameType==='LIVE_QUIZ'?{officialTimeLimitSec:timer,maxParticipants:500}:{maxParticipants:10,questionDistributionMode}});
-   const result=await api.createMatch(payload) as CreatedMatch;
-   await refresh();await openMatch(result.match.matchId);setNotice('Competition created. Open the lobby when you are ready.');setCreating(false);
- }catch(x){setError(x instanceof Error?x.message:'Could not create competition.');}finally{setBusy(false);}}
- async function command(name:string,recoveryAction?:'RESUME_ROUND'|'CLOSE_ROUND_AND_CONTINUE'|'END_MATCH'){if(!api||!selected)return;if(name==='START_MATCH'&&selected.engine.gameType==='TUG_OF_WAR'&&selected.engine.questionDistributionMode==='UNIQUE_PER_PLAYER'){const count=participants.length;if(count<2||count>10||selected.engine.questionCount%count!==0){setError('Unique allocation cannot start: the final joined player count must be 2–10 and the question count must be exactly divisible by that count.');return;}}setBusy(true);setError('');setNotice('');try{const latest=await api.matchDetails<MatchDetails>(selected.engine.matchId);await api.sendHostCommand(selected.engine.matchId,{commandId:makeId(),command:name,expectedEventSeq:latest.engine.eventSeq,...(recoveryAction?{recoveryAction}:{})});setSelected(await api.matchDetails<MatchDetails>(selected.engine.matchId));await refresh();setNotice(name.replaceAll('_',' ')+' completed.');}catch(x){setError(x instanceof Error?x.message:'Command failed. Refresh and try again.');}finally{setBusy(false);}}
- function signOut(){clearAdminToken();setApi(null);setToken('');setMatches([]);setSelected(null);setHostCredential(null);setParticipants([]);setLeaderboard([]);setError('');setNotice('');}
- return <AppShell><div className="mx-auto max-w-6xl"><Link to="/" className="mb-6 inline-flex items-center gap-2 text-xs font-semibold text-slate-400 hover:text-cyan-200"><ArrowLeft className="h-4 w-4"/> Back to overview</Link>
- {!api?<div className="grid overflow-hidden rounded-[2rem] border border-white/10 bg-slate-950/75 shadow-2xl lg:grid-cols-2"><div className="relative flex min-h-[460px] flex-col justify-between bg-gradient-to-br from-indigo-950 via-slate-950 to-cyan-950/80 p-8 sm:p-10"><div className="auth-orbit"/><div className="relative"><span className="mb-5 inline-flex rounded-full border border-violet-300/20 bg-violet-300/10 px-3 py-1 text-[10px] font-bold uppercase tracking-[.2em] text-violet-200">Restricted operator zone</span><ShieldCheck className="mb-5 h-10 w-10 text-cyan-200"/><h1 className="text-4xl font-black text-white">Command<br/><span className="hero-title-gradient">the arena.</span></h1><p className="mt-4 max-w-sm text-sm leading-6 text-slate-400">Create competitions, manage the lobby, control the live game and publish results.</p></div><p className="text-xs text-slate-500">Server-verified admin access</p></div><div className="flex flex-col justify-center p-6 sm:p-10"><p className="text-[10px] font-bold uppercase tracking-[.22em] text-cyan-200">Admin authentication</p><h2 className="mt-2 text-2xl font-extrabold text-white">Secure sign in</h2><p className="mt-2 text-sm text-slate-400">Enter the admin access token supplied by the project operator.</p><form onSubmit={signIn} className="mt-8 space-y-5"><Input label="Admin access token" type="password" autoComplete="current-password" placeholder="Paste your admin token" value={token} onChange={e=>setToken(e.target.value)} required minLength={16}/>{error&&<Alert>{error}</Alert>}<Button type="submit" size="lg" fullWidth loading={busy}>Verify & enter console</Button></form><p className="mt-5 text-xs leading-5 text-slate-500">The token stays in page memory and is not saved to browser storage.</p></div></div>
- :<div className="space-y-6"><section className="flex flex-wrap items-center justify-between gap-4 rounded-3xl border border-white/10 bg-slate-950/75 p-6"><div><span className="text-[10px] font-bold uppercase tracking-[.2em] text-emerald-200">Access verified</span><h1 className="mt-2 text-3xl font-black text-white">Admin console</h1><p className="mt-2 text-sm text-slate-400">Competition management and live controls.</p></div><div className="flex flex-wrap gap-2"><Link to="/questions"><Button variant="secondary" leftIcon={<BookOpen className="h-4 w-4"/>}>Question library</Button></Link><Button variant="secondary" onClick={()=>void refresh()} disabled={busy} leftIcon={<RefreshCw className="h-4 w-4"/>}>Refresh</Button><Button variant="secondary" onClick={signOut} leftIcon={<LogOut className="h-4 w-4"/>}>Sign out</Button></div></section>
- <div className="grid gap-3 sm:grid-cols-3"><Stat icon={<Activity/>} value={matches.length} label="Recent competitions"/><Stat icon={<Trophy/>} value={matches.filter(m=>m.status==='COMPLETED').length} label="Completed"/><Stat icon={<Clock3/>} value={matches.filter(m=>['LOBBY','IN_PROGRESS','PAUSED','INTERRUPTED'].includes(m.status)).length} label="Waiting or active"/></div>
- {error&&<Alert>{error}</Alert>}{selected&&<div className="flex items-center gap-2 text-[11px] text-slate-400"><span className={`h-2 w-2 rounded-full ${hostRealtime.status==='connected'?'bg-emerald-400':hostRealtime.status==='reconnecting'?'bg-amber-300':'bg-rose-400'}`}/>{hostRealtime.status==='connected'?'Live host connection':hostRealtime.status==='reconnecting'?'Reconnecting to live match':'Host connection '+hostRealtime.status}</div>}{notice&&<p role="status" className="rounded-xl border border-emerald-300/20 bg-emerald-300/10 p-3 text-sm text-emerald-100">{notice}</p>}
- <div className="grid gap-5 lg:grid-cols-[.8fr_1.2fr]"><section className="rounded-3xl border border-white/10 bg-slate-950/65 p-5"><div className="flex items-center justify-between"><div><h2 className="font-bold text-white">Competitions</h2><p className="mt-1 text-xs text-slate-500">Select or create a match.</p></div><Button size="sm" onClick={()=>{setCreating(true);setSelected(null);setError('');}} leftIcon={<Plus/>}>Create</Button></div><div className="mt-4 space-y-2">{matches.length===0?<p className="rounded-xl border border-dashed border-white/15 p-6 text-center text-xs text-slate-500">No competitions created yet.</p>:matches.map(m=><button key={m.matchId} onClick={()=>void openMatch(m.matchId)} className={['w-full rounded-xl border p-3 text-left',selected?.engine.matchId===m.matchId?'border-cyan-300/35 bg-cyan-300/10':'border-white/10 bg-white/[.025]'].join(' ')}><span className="flex justify-between gap-2"><b className="text-sm text-slate-100">{m.title}</b><small className="text-[9px] text-slate-400">{m.status.replaceAll('_',' ')}</small></span><small className="mt-1 block font-mono text-[10px] text-slate-500">{m.matchId}</small></button>)}</div></section>
- <section className="rounded-3xl border border-white/10 bg-slate-950/65 p-5 sm:p-6">{creating?<><h2 className="font-bold text-white">Create competition</h2><p className="mt-1 text-xs text-slate-500">Prepare the questions and create a waiting room.</p><form onSubmit={createMatch} className="mt-5 space-y-4"><Input label="Competition title" value={title} onChange={e=>setTitle(e.target.value)} required maxLength={160}/><div><label className="mb-2 block text-xs font-semibold text-slate-300">Game</label><div className="grid grid-cols-2 gap-2">{(['LIVE_QUIZ','TUG_OF_WAR'] as const).map(g=><button type="button" key={g} onClick={()=>setGameType(g)} className={['rounded-xl border p-3 text-xs font-bold',gameType===g?'border-cyan-300/40 bg-cyan-300/10 text-cyan-100':'border-white/10 text-slate-400'].join(' ')}>{g==='LIVE_QUIZ'?'Live Quiz':'Tug of War'}</button>)}</div></div>{gameType==='TUG_OF_WAR'&&<div><label className="mb-2 block text-xs font-semibold text-slate-300">Question distribution</label><div className="grid gap-2 sm:grid-cols-2"><button type="button" onClick={()=>setQuestionDistributionMode('SHARED_SET')} className={['rounded-xl border p-3 text-left',questionDistributionMode==='SHARED_SET'?'border-cyan-300/40 bg-cyan-300/10 text-cyan-100':'border-white/10 text-slate-400'].join(' ')}><b className="block text-xs">Shared Question Set · Official</b><small className="mt-1 block text-[10px] leading-4">Every player answers every question in an independently shuffled order. Follows the official PDF.</small></button><button type="button" onClick={()=>setQuestionDistributionMode('UNIQUE_PER_PLAYER')} className={['rounded-xl border p-3 text-left',questionDistributionMode==='UNIQUE_PER_PLAYER'?'border-amber-300/40 bg-amber-300/10 text-amber-100':'border-white/10 text-slate-400'].join(' ')}><b className="block text-xs">Unique Question Allocation · Custom</b><small className="mt-1 block text-[10px] leading-4">Disjoint equal-sized question sets. Requires Custom Mode and exact divisibility by final player count.</small></button></div>{questionDistributionMode==='UNIQUE_PER_PLAYER'&&<p className="mt-2 rounded-lg border border-amber-300/20 bg-amber-300/5 p-2 text-[10px] leading-4 text-amber-100">This changes the official PDF rule that every player answers every question. The server will validate the final roster before the match starts.</p>}</div>}{gameType==='LIVE_QUIZ'&&<div><label className="mb-2 block text-xs font-semibold text-slate-300">Official question timer</label><div className="grid grid-cols-2 gap-2">{([60,120] as const).map(n=><button type="button" key={n} onClick={()=>setTimer(n)} className={['rounded-xl border p-3 text-xs font-bold',timer===n?'border-cyan-300/40 bg-cyan-300/10 text-cyan-100':'border-white/10 text-slate-400'].join(' ')}>{n} seconds</button>)}</div></div>}<div><label className="mb-2 block text-xs font-semibold text-slate-300">Questions (JSON)</label><textarea value={questionsJson} onChange={e=>setQuestionsJson(e.target.value)} rows={13} spellCheck={false} className="w-full rounded-xl border border-white/10 bg-[#070b16] p-3 font-mono text-[11px] leading-5 text-slate-200 outline-none focus:border-cyan-300/40"/><p className="mt-2 text-[11px] text-slate-500">Each question needs a prompt, 2–8 options and a correctOptionId. Official Live Quiz scoring and timer rules are applied automatically.</p></div><div className="flex gap-2"><Button type="submit" loading={busy}>Create waiting room</Button><Button type="button" variant="secondary" onClick={()=>setCreating(false)}>Cancel</Button></div></form></>:selected?<><div className="flex flex-wrap justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[.18em] text-cyan-200">{selected.engine.gameType==='LIVE_QUIZ'?'Live Quiz':'Tug of War'}</p><h2 className="mt-1 text-xl font-bold text-white">{selected.engine.title}</h2><p className="mt-1 font-mono text-[10px] text-slate-500">{selected.engine.matchId}</p></div><span className="rounded-full border border-white/10 px-3 py-1 text-[10px] text-slate-300">{selected.engine.status.replaceAll('_',' ')}</span></div><div className="mt-5 grid grid-cols-2 gap-3"><Metric label="Questions" value={selected.engine.questionCount}/><Metric label="Current question" value={selected.engine.currentQuestionIndex+1}/></div>{selected.engine.gameType==='TUG_OF_WAR'&&<div className="mt-3 rounded-xl border border-white/10 bg-white/[.025] p-3"><p className="text-xs font-semibold text-slate-200">Question distribution: {selected.engine.questionDistributionMode==='UNIQUE_PER_PLAYER'?'Unique allocation · Custom':'Shared set · Official PDF'}</p>{selected.engine.questionDistributionMode==='UNIQUE_PER_PLAYER'&&<p className="mt-1 text-[11px] leading-5 text-slate-400">Roster: {participants.length} players · Questions: {selected.engine.questionCount} · {participants.length>0?selected.engine.questionCount%participants.length===0?'Exact division — equal allocation is possible.':`Not divisible (remainder ${selected.engine.questionCount%participants.length}) — the server will block Start.`:'Waiting for players to join.'}</p>}</div>}{selected.engine.tugState&&<div className="mt-5 rounded-2xl border border-amber-300/20 bg-amber-300/[.04] p-4"><div className="flex justify-between text-xs text-slate-200"><b>Team A · {selected.engine.tugState.teams.A.playerCount}</b><b>Team B · {selected.engine.tugState.teams.B.playerCount}</b></div><div className="mt-3 h-3 overflow-hidden rounded-full bg-slate-800"><div className="h-full rounded-full bg-gradient-to-r from-amber-300 to-cyan-300" style={{width:`${(selected.engine.tugState.ropePosition+100)/2}%`}}/></div><p className="mt-2 text-center text-[10px] text-slate-400">Leading: {selected.engine.tugState.leadingTeamId==='TIE'?'Tied':`Team ${selected.engine.tugState.leadingTeamId}`}</p></div>}<div className="mt-5 grid grid-cols-2 gap-2 sm:grid-cols-3">{controls(selected.engine.gameType,selected.engine.status).map(c=><Button key={c.name} size="sm" variant={c.primary?'primary':'secondary'} disabled={busy} onClick={()=>void command(c.name)}>{c.label}</Button>)}{selected.engine.status==='INTERRUPTED'&&<><Button size="sm" variant="primary" disabled={busy} onClick={()=>void command('RECOVER_MATCH','RESUME_ROUND')}>Resume round</Button><Button size="sm" variant="secondary" disabled={busy} onClick={()=>void command('RECOVER_MATCH','CLOSE_ROUND_AND_CONTINUE')}>Close round & continue</Button><Button size="sm" variant="danger" disabled={busy} onClick={()=>void command('RECOVER_MATCH','END_MATCH')}>End match</Button></>}</div><div className="mt-6 rounded-2xl border border-white/10 bg-white/[.025] p-4"><div className="flex items-center justify-between"><div><h3 className="text-sm font-bold text-white">Participant lobby</h3><p className="mt-1 text-[11px] text-slate-500">Live connection and team status</p></div><span className="rounded-full bg-cyan-300/10 px-2.5 py-1 text-[10px] font-bold text-cyan-100">{participants.length} joined</span></div>{participants.length===0?<p className="mt-4 rounded-xl border border-dashed border-white/10 p-4 text-center text-xs text-slate-500">Participants will appear here when they join.</p>:<div className="mt-3 max-h-64 space-y-2 overflow-y-auto">{participants.map(p=><div key={p.participantId} className="flex items-center justify-between gap-3 rounded-xl border border-white/5 bg-slate-900/70 px-3 py-2"><div className="min-w-0"><p className="truncate text-xs font-semibold text-slate-100">{p.displayName}</p><p className="text-[10px] text-slate-500">{p.teamId?`Team ${p.teamId}`:'Individual participant'}</p></div><span className="flex items-center gap-1.5 text-[10px] text-slate-400"><i className={`h-1.5 w-1.5 rounded-full ${p.connected?'bg-emerald-400':'bg-slate-600'}`}/>{p.connected?'Connected':'Offline'}</span></div>)}</div>}</div>{leaderboard.length>0&&<div className="mt-4 rounded-2xl border border-white/10 p-4"><h3 className="text-sm font-bold text-white">Live standings</h3><div className="mt-3 space-y-2">{leaderboard.slice(0,10).map(row=><div key={`${row.rank}-${row.displayName}`} className="flex justify-between text-xs"><span className="text-slate-300">#{row.rank} · {row.displayName}</span><b className="text-cyan-100">{row.scoreMilli===null?'—':(row.scoreMilli/1000).toLocaleString()}</b></div>)}</div></div>}<Button variant="secondary" size="sm" className="mt-4" onClick={()=>void refreshSelected()} disabled={busy}>Refresh match status</Button></>:<div className="flex min-h-72 flex-col items-center justify-center text-center"><Swords className="h-9 w-9 text-cyan-300"/><h2 className="mt-4 font-bold text-white">Select a competition</h2><p className="mt-2 max-w-xs text-xs leading-5 text-slate-500">Create a competition or select one from the list to manage it.</p></div>}</section></div></div>}</div></AppShell>;
+  const [matches, setMatches] = useState<CoordinatorMatchSummary[]>([]);
+  const [activeMatchSummary, setActiveMatchSummary] = useState<CoordinatorMatchSummary | null>(
+    null,
+  );
+  const [selectedMatch, setSelectedMatch] = useState<MatchDetails | null>(null);
+  const [archiveOutbox, setArchiveOutbox] = useState<ArchiveOutboxRecord | null | undefined>(
+    undefined,
+  );
+
+  // Local Question Packs
+  const [packs, setPacks] = useState<LocalQuestionPack[]>(() => readStoredQuestionPacks());
+
+  // Create Match form state
+  const [selectedPackId, setSelectedPackId] = useState<string>('starter');
+  const [showRawJson, setShowRawJson] = useState(false);
+  const [customJsonText, setCustomJsonText] = useState(() =>
+    JSON.stringify(STARTER_QUESTIONS, null, 2),
+  );
+  const [matchTitle, setMatchTitle] = useState('NIMBUS Buildathon 2.0 Live Round');
+  const [gameType, setGameType] = useState<GameType>('LIVE_QUIZ');
+  const [mode, setMode] = useState<GameMode>('COMPETITION');
+  const [showCustomModeWarning, setShowCustomModeWarning] = useState(false);
+  const [officialTimeLimitSec, setOfficialTimeLimitSec] = useState<60 | 120>(60);
+  const [resultRevealPolicy, setResultRevealPolicy] =
+    useState<ResultRevealPolicy>('AFTER_ADMIN_PUBLISH');
+  const [maxParticipants, setMaxParticipants] = useState<number>(500);
+  const [negativeMarkingPoints, setNegativeMarkingPoints] = useState<number>(0);
+  const [allowAnswerChange, setAllowAnswerChange] = useState<boolean>(false);
+  const [allowCustomNavigation, setAllowCustomNavigation] = useState<boolean>(false);
+  const [wholeQuizTimerSec, setWholeQuizTimerSec] = useState<string>('');
+
+  // Live Match state
+  const [hostCredential, setHostCredential] = useState<RealtimeCredential | null>(null);
+  const [participants, setParticipants] = useState<PublicParticipant[]>([]);
+  const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [participantFilter, setParticipantFilter] = useState('');
+  const [pendingConfirm, setPendingConfirm] = useState<HostControlDefinition | null>(null);
+  const [jumpQuestionIdx, setJumpQuestionIdx] = useState<number>(0);
+  const [interruptReason, setInterruptReason] = useState('Network or stage interruption');
+  const [lobbyOpenedAtMs, setLobbyOpenedAtMs] = useState<number | null>(null);
+  const [lobbyElapsedSec, setLobbyElapsedSec] = useState<number>(0);
+
+  // Operation state
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
+
+  const continueToRequestedPage = useCallback(() => {
+    if (typeof returnTo === 'string' && returnTo.startsWith('/') && !returnTo.startsWith('//')) {
+      navigate(returnTo, { replace: true });
+    }
+  }, [navigate, returnTo]);
+
+  // Verify existing sessionStorage token on mount
+  useEffect(() => {
+    const saved = getAdminToken();
+    if (!saved) return;
+    let cancelled = false;
+    const candidate = new NimbusApiClient({ getAccessToken: () => saved });
+    void Promise.all([
+      candidate.listMatches<CoordinatorMatchSummary>(),
+      candidate.activeMatch<CoordinatorMatchSummary>().catch(() => ({ activeMatch: null })),
+    ])
+      .then(([listRes, activeRes]) => {
+        if (cancelled) return;
+        setApi(candidate);
+        setMatches(listRes.matches);
+        setActiveMatchSummary(activeRes.activeMatch);
+      })
+      .catch(() => {
+        clearAdminToken();
+        if (!cancelled) {
+          setApi(null);
+          setTokenInput('');
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // Waiting-room elapsed reminder (never auto-starts per AGENTS.md)
+  useEffect(() => {
+    if (selectedMatch?.engine.status !== 'LOBBY') {
+      setLobbyOpenedAtMs(null);
+      setLobbyElapsedSec(0);
+      return;
+    }
+    const base = lobbyOpenedAtMs ?? Date.now();
+    if (lobbyOpenedAtMs === null) setLobbyOpenedAtMs(base);
+    const id = window.setInterval(() => {
+      setLobbyElapsedSec(Math.floor((Date.now() - base) / 1000));
+    }, 1000);
+    return () => window.clearInterval(id);
+  }, [selectedMatch?.engine.status, lobbyOpenedAtMs]);
+
+  const handleHostMessage = useCallback((message: ServerWsMessage) => {
+    switch (message.type) {
+      case 'lobby.snapshot':
+        setParticipants(message.participants);
+        break;
+      case 'player.joined':
+        setParticipants((current) => [
+          ...current.filter((p) => p.participantId !== message.participant.participantId),
+          message.participant,
+        ]);
+        break;
+      case 'player.disconnected':
+        setParticipants((current) =>
+          current.map((p) =>
+            p.participantId === message.participantId ? { ...p, connected: false } : p,
+          ),
+        );
+        break;
+      case 'leaderboard.updated':
+        setLeaderboard(message.entries);
+        if (message.tugState) {
+          setSelectedMatch((current) =>
+            current ? { ...current, engine: { ...current.engine, tugState: message.tugState } } : current,
+          );
+        }
+        break;
+      case 'reconnect.snapshot':
+        setParticipants(message.leaderboard.map(({ rank: _rank, ...participant }) => participant));
+        setLeaderboard(message.leaderboard);
+        setSelectedMatch((current) =>
+          current
+            ? {
+                ...current,
+                engine: {
+                  ...current.engine,
+                  status: message.matchStatus,
+                  interruptedReason: message.interruptedReason,
+                  resultsPublished: message.resultsPublished,
+                  ...(message.tugState ? { tugState: message.tugState } : {}),
+                },
+              }
+            : current,
+        );
+        break;
+      case 'match.state':
+        setSelectedMatch((current) =>
+          current
+            ? {
+                ...current,
+                engine: {
+                  ...current.engine,
+                  status: message.status,
+                  currentQuestionIndex: message.currentQuestionIndex,
+                  interruptedReason: message.interruptedReason,
+                  resultsPublished: message.resultsPublished,
+                  eventSeq: message.eventSeq,
+                  ...(message.tugState ? { tugState: message.tugState } : {}),
+                },
+              }
+            : current,
+        );
+        break;
+      default:
+        break;
+    }
+  }, []);
+
+  const hostRealtime = useRealtimeConnection({
+    matchId: selectedMatch?.engine.matchId ?? null,
+    credential: hostCredential,
+    onMessage: handleHostMessage,
+    onCredential: setHostCredential,
+  });
+
+  const refreshMatches = useCallback(
+    async (client: NimbusApiClient | null = api) => {
+      if (!client) return;
+      const [listRes, activeRes] = await Promise.all([
+        client.listMatches<CoordinatorMatchSummary>(),
+        client.activeMatch<CoordinatorMatchSummary>().catch(() => ({ activeMatch: null })),
+      ]);
+      setMatches(listRes.matches);
+      setActiveMatchSummary(activeRes.activeMatch);
+    },
+    [api],
+  );
+
+  const loadArchiveStatus = useCallback(
+    async (matchId: string, client: NimbusApiClient | null = api) => {
+      if (!client) return;
+      try {
+        const res = await client.archiveStatus(matchId);
+        setArchiveOutbox(res.outbox ?? null);
+      } catch {
+        setArchiveOutbox(null);
+      }
+    },
+    [api],
+  );
+
+  const openMatch = useCallback(
+    async (matchId: string, targetTab: AdminTab = 'live', client: NimbusApiClient | null = api) => {
+      if (!client) return;
+      setBusy(true);
+      setError('');
+      setPendingConfirm(null);
+      try {
+        const details = await client.matchDetails<MatchDetails>(matchId);
+        setSelectedMatch(details);
+        setParticipants([]);
+        setLeaderboard([]);
+        setActiveTab(targetTab);
+
+        // Open host WS session for live/lobby matches
+        if (!['COMPLETED', 'CANCELLED'].includes(details.engine.status)) {
+          try {
+            const host = await client.createHostSession<{ sessionToken: string }>(matchId);
+            setHostCredential({ type: 'session', token: host.sessionToken });
+          } catch {
+            setHostCredential(null);
+          }
+        } else {
+          setHostCredential(null);
+        }
+
+        void loadArchiveStatus(matchId, client);
+      } catch (err) {
+        setError(err instanceof Error ? err.message : 'Could not load match details.');
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, loadArchiveStatus],
+  );
+
+  async function handleSignIn(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    setBusy(true);
+    setError('');
+    const trimmed = tokenInput.trim();
+    const candidate = new NimbusApiClient({ getAccessToken: () => trimmed });
+    try {
+      const [listRes, activeRes] = await Promise.all([
+        candidate.listMatches<CoordinatorMatchSummary>(),
+        candidate.activeMatch<CoordinatorMatchSummary>().catch(() => ({ activeMatch: null })),
+      ]);
+      saveAdminToken(trimmed);
+      setApi(candidate);
+      setMatches(listRes.matches);
+      setActiveMatchSummary(activeRes.activeMatch);
+      continueToRequestedPage();
+    } catch (err) {
+      setError(
+        err instanceof ApiClientError
+          ? err.message
+          : 'Could not verify admin token against the NIMBUS Worker.',
+      );
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  function handleSignOut(): void {
+    clearAdminToken();
+    setApi(null);
+    setTokenInput('');
+    setMatches([]);
+    setActiveMatchSummary(null);
+    setSelectedMatch(null);
+    setHostCredential(null);
+    setParticipants([]);
+    setLeaderboard([]);
+    setError('');
+    setNotice('');
+  }
+
+  function handleGameTypeChange(nextType: GameType): void {
+    setGameType(nextType);
+    if (mode === 'COMPETITION') {
+      setMaxParticipants(nextType === 'TUG_OF_WAR' ? 10 : 500);
+    }
+  }
+
+  function resolveSelectedQuestions(): MatchQuestionInput[] {
+    if (showRawJson) {
+      const parsed = JSON.parse(customJsonText);
+      if (!Array.isArray(parsed)) throw new Error('Questions JSON must be an array.');
+      return parsed as MatchQuestionInput[];
+    }
+    if (selectedPackId === 'starter') {
+      return STARTER_QUESTIONS.map((q) => ({ ...q, options: q.options.map((o) => ({ ...o })) }));
+    }
+    const pack = packs.find((p) => p.packId === selectedPackId);
+    if (!pack) {
+      throw new Error('Selected question pack was not found. Pick a pack or starter questions.');
+    }
+    return pack.questions.map((q) => ({ ...q, options: q.options.map((o) => ({ ...o })) }));
+  }
+
+  async function handleCreateMatch(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    if (!api) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      const questions = resolveSelectedQuestions();
+      const payload = buildCreateMatchPayload({
+        requestId: makeSafeId(),
+        title: matchTitle,
+        gameType,
+        mode,
+        resultRevealPolicy,
+        officialTimeLimitSec,
+        maxParticipants,
+        questions,
+        customOptions:
+          mode === 'CUSTOM'
+            ? {
+                negativeMarkingPoints,
+                allowAnswerChange,
+                allowCustomNavigation,
+                wholeQuizTimerSec: wholeQuizTimerSec.trim() ? Number(wholeQuizTimerSec) : null,
+              }
+            : undefined,
+      });
+
+      const created = (await api.createMatch(payload)) as CreatedMatchResponse;
+      await refreshMatches(api);
+      await openMatch(created.match.matchId, 'live', api);
+      setNotice('Match created. Open the waiting room when ready for students to scan and join.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not create competition.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function sendHostCommand(
+    command: HostCommandName,
+    extra: {
+      readonly recoveryAction?: 'RESUME_ROUND' | 'CLOSE_ROUND_AND_CONTINUE' | 'END_MATCH';
+      readonly questionIndex?: number;
+      readonly reason?: string;
+    } = {},
+  ): Promise<void> {
+    if (!api || !selectedMatch) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    setPendingConfirm(null);
+    try {
+      const latest = await api.matchDetails<MatchDetails>(selectedMatch.engine.matchId);
+      await api.sendHostCommand(selectedMatch.engine.matchId, {
+        commandId: makeSafeId(),
+        command,
+        expectedEventSeq: latest.engine.eventSeq,
+        ...extra,
+      });
+      const updated = await api.matchDetails<MatchDetails>(selectedMatch.engine.matchId);
+      setSelectedMatch(updated);
+      await refreshMatches(api);
+      if (['END_MATCH', 'PUBLISH_RESULTS', 'RECOVER_MATCH'].includes(command)) {
+        void loadArchiveStatus(selectedMatch.engine.matchId, api);
+      }
+      setNotice(`${command.replaceAll('_', ' ')} executed successfully.`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Command failed. Refresh match status and retry.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleRevokeParticipant(participant: PublicParticipant): Promise<void> {
+    if (!api || !selectedMatch) return;
+    setBusy(true);
+    setError('');
+    try {
+      const res = await api.revokeSession(selectedMatch.engine.matchId, {
+        participantId: participant.participantId,
+      });
+      setParticipants((current) =>
+        current.map((p) =>
+          p.participantId === participant.participantId ? { ...p, connected: false } : p,
+        ),
+      );
+      setNotice(
+        `Revoked ${res.revokedCount} active session${res.revokedCount === 1 ? '' : 's'} for ${participant.displayName}.`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to revoke session.');
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  const totalLocalQuestions = useMemo(
+    () => packs.reduce((sum, p) => sum + p.questions.length, 0),
+    [packs],
+  );
+
+  const availableCommands = useMemo(() => {
+    if (!selectedMatch) return [];
+    return getAvailableHostCommands(
+      selectedMatch.engine.gameType,
+      selectedMatch.engine.status,
+      selectedMatch.engine.resultsPublished,
+    );
+  }, [selectedMatch]);
+
+  const filteredParticipants = useMemo(() => {
+    const q = participantFilter.trim().toLowerCase();
+    if (!q) return participants;
+    return participants.filter(
+      (p) =>
+        p.displayName.toLowerCase().includes(q) ||
+        (p.teamId ? `team ${p.teamId}`.includes(q) : false),
+    );
+  }, [participants, participantFilter]);
+
+  const joinUrl = useMemo(() => {
+    if (!selectedMatch) return '';
+    return buildJoinLink(window.location.origin, selectedMatch.engine.matchId);
+  }, [selectedMatch]);
+
+  // UNAUTHENTICATED SIGN-IN VIEW
+  if (!api) {
+    return (
+      <AppShell>
+        <div className="mx-auto max-w-5xl">
+          <Link
+            to="/"
+            className="mb-6 inline-flex items-center gap-2 text-xs font-medium text-slate-400 transition-colors hover:text-cyan-200"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Back to overview
+          </Link>
+
+          <div className="surface-panel grid overflow-hidden rounded-[2rem] lg:grid-cols-2">
+            {/* Left Command Brand Panel */}
+            <div className="relative flex min-h-[420px] flex-col justify-between bg-gradient-to-br from-[#0e1938] via-[#090f24] to-[#081b2a] p-8 sm:p-10">
+              <div
+                aria-hidden="true"
+                className="pointer-events-none absolute -top-24 -right-24 h-64 w-64 rounded-full bg-cyan-500/12 blur-3xl"
+              />
+              <div className="relative">
+                <div className="mb-6 grid h-12 w-12 place-items-center rounded-2xl border border-cyan-400/35 bg-cyan-500/15 text-cyan-200">
+                  <ShieldCheck className="h-6 w-6" />
+                </div>
+                <p className="text-xs font-semibold text-cyan-300">Operator Console</p>
+                <h1 className="mt-2 font-display text-4xl font-black tracking-tight text-white">
+                  Command the Arena.
+                </h1>
+                <p className="mt-4 max-w-sm text-sm leading-relaxed text-slate-300">
+                  Launch official Live Quiz or Tug of War matches, manage waiting rooms with QR
+                  check-in, broadcast to projectors, and inspect permanent DynamoDB archives.
+                </p>
+
+                <ul className="mt-6 space-y-2.5 text-xs text-slate-300">
+                  <li className="flex items-center gap-2.5">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-cyan-300" />
+                    Single-active-match concurrency enforced by Cloudflare Coordinator
+                  </li>
+                  <li className="flex items-center gap-2.5">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-cyan-300" />
+                    Official Buildathon Competition Mode lock with Custom Mode override
+                  </li>
+                  <li className="flex items-center gap-2.5">
+                    <CheckCircle2 className="h-4 w-4 shrink-0 text-cyan-300" />
+                    Authoritative server timers, session revocation, and archive status
+                  </li>
+                </ul>
+              </div>
+
+              <p className="relative mt-8 text-xs text-slate-400">
+                Server-verified HMAC admin authentication · RGUKT Ongole Buildathon 2.0
+              </p>
+            </div>
+
+            {/* Right Sign-In Form */}
+            <div className="flex flex-col justify-center p-7 sm:p-10">
+              <p className="text-xs font-semibold text-cyan-300">Admin Verification</p>
+              <h2 className="mt-1.5 font-display text-2xl font-bold text-white">
+                Sign in to Command Center
+              </h2>
+              <p className="mt-2 text-sm text-slate-400">
+                Enter the HMAC bearer token generated for the NIMBUS Worker operator role.
+              </p>
+
+              <form onSubmit={(e) => void handleSignIn(e)} className="mt-7 space-y-5">
+                <Input
+                  label="Admin access token"
+                  type="password"
+                  autoComplete="current-password"
+                  placeholder="Paste your admin bearer token"
+                  value={tokenInput}
+                  onChange={(e) => setTokenInput(e.target.value)}
+                  required
+                  minLength={16}
+                />
+
+                {error && (
+                  <div
+                    role="alert"
+                    className="rounded-2xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-100"
+                  >
+                    {error}
+                  </div>
+                )}
+
+                <Button type="submit" size="lg" fullWidth loading={busy}>
+                  Verify & Enter Console
+                </Button>
+              </form>
+
+              <p className="mt-5 text-xs leading-relaxed text-slate-400">
+                Tokens are verified against <code className="font-mono text-slate-300">/api/matches</code>{' '}
+                and held only in this tab&apos;s <code className="font-mono text-slate-300">sessionStorage</code>.
+              </p>
+            </div>
+          </div>
+        </div>
+      </AppShell>
+    );
+  }
+
+  // AUTHENTICATED ADMIN COMMAND CENTER
+  return (
+    <AppShell>
+      <div className="mx-auto max-w-7xl space-y-6">
+        {/* Top Command Header */}
+        <section className="surface-panel flex flex-wrap items-center justify-between gap-4 rounded-3xl p-5 sm:p-6">
+          <div>
+            <div className="flex flex-wrap items-center gap-3">
+              <h1 className="font-display text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
+                Admin Command Center
+              </h1>
+              <StatusBadge label="Operator Verified" tone="emerald" />
+            </div>
+            <p className="mt-1 text-xs text-slate-400">
+              Manage Live Quiz & Tug of War matches, question sets, projector display, and archive
+              status.
+            </p>
+          </div>
+
+          <div className="flex flex-wrap items-center gap-2">
+            <Link
+              to={
+                selectedMatch
+                  ? `/projector?matchId=${encodeURIComponent(selectedMatch.engine.matchId)}`
+                  : '/projector'
+              }
+            >
+              <Button variant="secondary" size="sm" leftIcon={<MonitorPlay className="h-4 w-4" />}>
+                Projector
+              </Button>
+            </Link>
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={busy}
+              onClick={() => void refreshMatches()}
+              leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+            >
+              Refresh
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={handleSignOut}
+              leftIcon={<LogOut className="h-3.5 w-3.5" />}
+            >
+              Sign Out
+            </Button>
+          </div>
+        </section>
+
+        {/* Primary Workspace Tabs */}
+        <nav
+          aria-label="Admin sections"
+          className="flex items-center gap-1.5 overflow-x-auto rounded-2xl border border-slate-800/90 bg-[#080d1d] p-1.5"
+        >
+          {(
+            [
+              { id: 'overview', label: 'Overview', icon: LayoutDashboard },
+              { id: 'create', label: 'Create Match', icon: Plus },
+              { id: 'live', label: 'Live Control', icon: PlayCircle },
+              { id: 'questions', label: 'Question Bank', icon: BookOpen },
+              { id: 'archive', label: 'Results & Archive', icon: Archive },
+            ] as const
+          ).map(({ id, label, icon: Icon }) => (
+            <button
+              key={id}
+              type="button"
+              onClick={() => setActiveTab(id)}
+              className={[
+                'inline-flex items-center gap-2 rounded-xl px-4 py-2 text-xs font-semibold whitespace-nowrap shrink-0 transition-colors',
+                activeTab === id
+                  ? 'bg-cyan-500/18 text-cyan-100'
+                  : 'text-slate-400 hover:bg-white/[0.04] hover:text-slate-200',
+              ].join(' ')}
+            >
+              <Icon className="h-4 w-4" />
+              {label}
+            </button>
+          ))}
+        </nav>
+
+        {/* Feedback Banners */}
+        {error && (
+          <div
+            role="alert"
+            className="flex items-start gap-2.5 rounded-2xl border border-rose-500/35 bg-rose-500/10 px-4 py-3 text-xs text-rose-100"
+          >
+            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+            <span>{error}</span>
+          </div>
+        )}
+        {notice && (
+          <div
+            role="status"
+            className="flex items-start gap-2.5 rounded-2xl border border-emerald-400/30 bg-emerald-500/10 px-4 py-3 text-xs text-emerald-100"
+          >
+            <CheckCircle2 className="mt-0.5 h-4 w-4 shrink-0 text-emerald-300" />
+            <span>{notice}</span>
+          </div>
+        )}
+
+        {/* TAB 1: OVERVIEW */}
+        {activeTab === 'overview' && (
+          <div className="space-y-6">
+            {/* Compact KPI Row */}
+            <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-4">
+              <div className="surface-panel rounded-2xl p-5">
+                <div className="flex items-center justify-between text-slate-400">
+                  <span className="text-xs font-medium">Server Matches</span>
+                  <Activity className="h-4 w-4 text-cyan-300" />
+                </div>
+                <p className="mt-3 font-mono text-3xl font-bold text-white tabular-nums">
+                  {matches.length}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">Recent coordinator history</p>
+              </div>
+
+              <div className="surface-panel rounded-2xl p-5">
+                <div className="flex items-center justify-between text-slate-400">
+                  <span className="text-xs font-medium">Completed</span>
+                  <Trophy className="h-4 w-4 text-amber-300" />
+                </div>
+                <p className="mt-3 font-mono text-3xl font-bold text-white tabular-nums">
+                  {matches.filter((m) => m.status === 'COMPLETED').length}
+                </p>
+                <p className="mt-1 text-xs text-slate-400">Ready for archive review</p>
+              </div>
+
+              <div className="surface-panel rounded-2xl p-5">
+                <div className="flex items-center justify-between text-slate-400">
+                  <span className="text-xs font-medium">Saved Packs</span>
+                  <BookOpen className="h-4 w-4 text-violet-300" />
+                </div>
+                <p className="mt-3 font-mono text-3xl font-bold text-white tabular-nums">
+                  {packs.length}
+                </p>
+                <p className="mt-1 text-xs text-slate-400 tabular-nums">
+                  {totalLocalQuestions} local questions
+                </p>
+              </div>
+
+              <div className="surface-panel rounded-2xl p-5">
+                <div className="flex items-center justify-between text-slate-400">
+                  <span className="text-xs font-medium">Active Arena</span>
+                  <Clock3 className="h-4 w-4 text-emerald-300" />
+                </div>
+                <p className="mt-3 font-display text-lg font-bold text-white truncate">
+                  {activeMatchSummary ? formatMatchStatus(activeMatchSummary.status) : 'Idle'}
+                </p>
+                <p className="mt-1 truncate text-xs text-slate-400">
+                  {activeMatchSummary ? activeMatchSummary.title : 'Ready to launch a match'}
+                </p>
+              </div>
+            </div>
+
+            {/* Active Match Spotlight */}
+            {activeMatchSummary && (
+              <section className="surface-panel flex flex-wrap items-center justify-between gap-4 rounded-3xl border-cyan-400/35 p-6">
+                <div>
+                  <StatusBadge label="Active Match Running" tone="cyan" liveDot />
+                  <h2 className="mt-2 font-display text-xl font-bold text-white">
+                    {activeMatchSummary.title}
+                  </h2>
+                  <p className="mt-1 font-mono text-xs text-slate-400">
+                    {activeMatchSummary.matchId} · {formatMatchStatus(activeMatchSummary.status)}
+                  </p>
+                </div>
+                <div className="flex flex-wrap gap-2">
+                  <Button
+                    variant="primary"
+                    onClick={() => void openMatch(activeMatchSummary.matchId, 'live')}
+                  >
+                    Open Live Control
+                  </Button>
+                  <Link
+                    to={`/projector?matchId=${encodeURIComponent(activeMatchSummary.matchId)}`}
+                  >
+                    <Button variant="secondary" leftIcon={<MonitorPlay className="h-4 w-4" />}>
+                      Launch Projector
+                    </Button>
+                  </Link>
+                </div>
+              </section>
+            )}
+
+            {/* Recent Matches Table */}
+            <section className="surface-panel overflow-hidden rounded-3xl">
+              <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800/80 px-6 py-4">
+                <div>
+                  <h2 className="font-display text-lg font-bold text-white">Recent Competitions</h2>
+                  <p className="text-xs text-slate-400">
+                    Up to 25 recent matches tracked by the Cloudflare GameCoordinator
+                  </p>
+                </div>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  onClick={() => setActiveTab('create')}
+                  leftIcon={<Plus className="h-4 w-4" />}
+                >
+                  New Competition
+                </Button>
+              </div>
+
+              {matches.length === 0 ? (
+                <div className="p-10 text-center">
+                  <Swords className="mx-auto h-9 w-9 text-cyan-300" />
+                  <p className="mt-3 font-display text-base font-bold text-white">
+                    No competitions created yet
+                  </p>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Create your first Live Quiz or Tug of War match from your Question Bank.
+                  </p>
+                  <Button
+                    size="sm"
+                    variant="primary"
+                    className="mt-4"
+                    onClick={() => setActiveTab('create')}
+                  >
+                    Create First Match
+                  </Button>
+                </div>
+              ) : (
+                <div className="overflow-x-auto">
+                  <table className="w-full border-collapse text-left text-sm">
+                    <thead>
+                      <tr className="border-b border-slate-800/80 text-xs text-slate-400">
+                        <th className="px-6 py-3 font-medium">Competition</th>
+                        <th className="px-3 py-3 font-medium">Status</th>
+                        <th className="hidden px-3 py-3 font-medium sm:table-cell">Match ID</th>
+                        <th className="hidden px-3 py-3 font-medium md:table-cell">Created</th>
+                        <th className="px-6 py-3 text-right font-medium">Actions</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/60">
+                      {matches.map((m) => (
+                        <tr key={m.matchId} className="hover:bg-white/[0.02]">
+                          <td className="px-6 py-3.5 font-semibold text-white">{m.title}</td>
+                          <td className="px-3 py-3.5">
+                            <StatusBadge
+                              label={formatMatchStatus(m.status)}
+                              status={m.status}
+                              liveDot={m.status === 'IN_PROGRESS'}
+                            />
+                          </td>
+                          <td className="hidden px-3 py-3.5 font-mono text-xs text-slate-400 sm:table-cell">
+                            {m.matchId}
+                          </td>
+                          <td className="hidden px-3 py-3.5 text-xs text-slate-400 tabular-nums md:table-cell">
+                            {formatTimestamp(m.createdAtMs)}
+                          </td>
+                          <td className="px-6 py-3.5 text-right">
+                            <div className="inline-flex items-center gap-2">
+                              <Button
+                                size="sm"
+                                variant="secondary"
+                                onClick={() =>
+                                  void openMatch(
+                                    m.matchId,
+                                    m.status === 'COMPLETED' ? 'archive' : 'live',
+                                  )
+                                }
+                              >
+                                {m.status === 'COMPLETED' ? 'Results' : 'Manage'}
+                              </Button>
+                            </div>
+                          </td>
+                        </tr>
+                      ))}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </section>
+          </div>
+        )}
+
+        {/* TAB 2: CREATE MATCH */}
+        {activeTab === 'create' && (
+          <form
+            onSubmit={(e) => void handleCreateMatch(e)}
+            className="grid gap-6 lg:grid-cols-[1.15fr_0.85fr]"
+          >
+            {/* Left: Match Setup & Rules */}
+            <section className="surface-panel space-y-6 rounded-3xl p-6">
+              <div>
+                <h2 className="font-display text-xl font-bold text-white">
+                  Configure Competition
+                </h2>
+                <p className="mt-1 text-xs text-slate-400">
+                  Official Buildathon PDF rules are enforced automatically in Competition Mode.
+                </p>
+              </div>
+
+              <Input
+                label="Competition title"
+                value={matchTitle}
+                onChange={(e) => setMatchTitle(e.target.value)}
+                required
+                maxLength={160}
+                placeholder="e.g. NIMBUS Buildathon 2.0 Grand Finals"
+              />
+
+              {/* Game Type Selector */}
+              <div>
+                <label className="mb-2 block text-xs font-semibold text-slate-300">
+                  Competition Format
+                </label>
+                <div className="grid gap-3 sm:grid-cols-2">
+                  {(
+                    [
+                      {
+                        type: 'LIVE_QUIZ',
+                        title: 'Live Quiz Arena',
+                        desc: 'Up to 500 individual students · synchronized questions · 500 base pts + speed bonus',
+                      },
+                      {
+                        type: 'TUG_OF_WAR',
+                        title: 'Tug of War',
+                        desc: '2 teams · 1–5 players per team · independent shuffled question flow · live rope',
+                      },
+                    ] as const
+                  ).map((item) => {
+                    const selected = gameType === item.type;
+                    return (
+                      <button
+                        key={item.type}
+                        type="button"
+                        onClick={() => handleGameTypeChange(item.type)}
+                        className={[
+                          'rounded-2xl border p-4 text-left transition-colors',
+                          selected
+                            ? 'border-cyan-400/60 bg-cyan-500/12 text-white'
+                            : 'border-slate-800 bg-slate-900/40 text-slate-300 hover:border-slate-700',
+                        ].join(' ')}
+                      >
+                        <p className="font-display text-base font-bold">{item.title}</p>
+                        <p className="mt-1 text-xs leading-relaxed text-slate-400">{item.desc}</p>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+
+              {/* Competition Mode Rule Lock vs Custom Mode */}
+              <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div className="flex items-center gap-2.5">
+                    {mode === 'COMPETITION' ? (
+                      <Lock className="h-4 w-4 text-cyan-300" />
+                    ) : (
+                      <Unlock className="h-4 w-4 text-amber-300" />
+                    )}
+                    <div>
+                      <p className="font-display text-sm font-bold text-white">
+                        {mode === 'COMPETITION'
+                          ? 'Competition Mode (Official Buildathon Rules Locked)'
+                          : 'Custom Mode (Modified Rules Active)'}
+                      </p>
+                      <p className="text-xs text-slate-400">
+                        {mode === 'COMPETITION'
+                          ? 'Official rules cannot be silently altered.'
+                          : 'Non-standard scoring or navigation overrides are enabled.'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {mode === 'COMPETITION' ? (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      leftIcon={<Sliders className="h-3.5 w-3.5" />}
+                      onClick={() => setShowCustomModeWarning((v) => !v)}
+                    >
+                      Edit Official Rules
+                    </Button>
+                  ) : (
+                    <Button
+                      type="button"
+                      size="sm"
+                      variant="secondary"
+                      leftIcon={<Lock className="h-3.5 w-3.5" />}
+                      onClick={() => {
+                        setMode('COMPETITION');
+                        setShowCustomModeWarning(false);
+                        setMaxParticipants(gameType === 'TUG_OF_WAR' ? 10 : 500);
+                      }}
+                    >
+                      Restore Official Rules
+                    </Button>
+                  )}
+                </div>
+
+                {/* Official Mode Locked Parameters */}
+                {mode === 'COMPETITION' && (
+                  <div className="mt-4 space-y-4 border-t border-slate-800/80 pt-4">
+                    {gameType === 'LIVE_QUIZ' ? (
+                      <div>
+                        <label className="mb-2 block text-xs font-medium text-slate-300">
+                          Official Question Timer (Buildathon Spec)
+                        </label>
+                        <div className="grid grid-cols-2 gap-2.5">
+                          {([60, 120] as const).map((sec) => (
+                            <button
+                              key={sec}
+                              type="button"
+                              onClick={() => setOfficialTimeLimitSec(sec)}
+                              className={[
+                                'rounded-xl border px-4 py-2.5 font-mono text-sm font-bold tabular-nums transition-colors',
+                                officialTimeLimitSec === sec
+                                  ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
+                                  : 'border-slate-800 bg-slate-900/50 text-slate-400 hover:border-slate-700',
+                              ].join(' ')}
+                            >
+                              {sec} seconds
+                            </button>
+                          ))}
+                        </div>
+                      </div>
+                    ) : (
+                      <p className="text-xs leading-relaxed text-slate-300">
+                        Two teams (1–5 players each, max 10). Every player receives all questions in
+                        an independently shuffled order. Correct answers add team points and pull
+                        the rope; ties break on lower aggregate answer time.
+                      </p>
+                    )}
+
+                    {showCustomModeWarning && (
+                      <div className="rounded-2xl border border-amber-400/40 bg-amber-500/10 p-4">
+                        <div className="flex items-start gap-2.5">
+                          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                          <div className="space-y-3 text-xs text-amber-100">
+                            <p className="font-semibold text-amber-200">
+                              Switch to Custom Mode to modify official rules?
+                            </p>
+                            <p className="leading-relaxed text-amber-100/90">
+                              Official Competition Mode enforces the NIMBUS Buildathon PDF rules
+                              (no negative marking, official 60/120s timer, locked navigation).
+                              Switching to Custom Mode records this match as Custom in the server
+                              audit log and archive.
+                            </p>
+                            <div className="flex flex-wrap gap-2">
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="amber"
+                                onClick={() => {
+                                  setMode('CUSTOM');
+                                  setShowCustomModeWarning(false);
+                                }}
+                              >
+                                Confirm Switch to Custom Mode
+                              </Button>
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="ghost"
+                                onClick={() => setShowCustomModeWarning(false)}
+                              >
+                                Keep Official Mode
+                              </Button>
+                            </div>
+                          </div>
+                        </div>
+                      </div>
+                    )}
+                  </div>
+                )}
+
+                {/* Custom Mode Controls */}
+                {mode === 'CUSTOM' && (
+                  <div className="mt-4 grid gap-4 border-t border-slate-800/80 pt-4 sm:grid-cols-2">
+                    <Input
+                      label="Negative marking (points)"
+                      type="number"
+                      min={0}
+                      max={1000}
+                      step={0.5}
+                      value={negativeMarkingPoints}
+                      onChange={(e) => setNegativeMarkingPoints(Math.max(0, Number(e.target.value) || 0))}
+                    />
+                    <Input
+                      label="Max participants"
+                      type="number"
+                      min={1}
+                      max={2000}
+                      value={maxParticipants}
+                      onChange={(e) => setMaxParticipants(Math.max(1, Number(e.target.value) || 10))}
+                    />
+                    <Input
+                      label="Whole-quiz timer (sec, optional)"
+                      type="number"
+                      min={10}
+                      max={14400}
+                      placeholder="Leave blank for per-question timers"
+                      value={wholeQuizTimerSec}
+                      onChange={(e) => setWholeQuizTimerSec(e.target.value)}
+                    />
+                    <div className="flex flex-col justify-center gap-2.5 pt-2">
+                      <label className="flex items-center gap-2 text-xs text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={allowAnswerChange}
+                          onChange={(e) => setAllowAnswerChange(e.target.checked)}
+                          className="h-4 w-4 accent-amber-400"
+                        />
+                        Allow changing submitted answers
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-slate-200">
+                        <input
+                          type="checkbox"
+                          checked={allowCustomNavigation}
+                          onChange={(e) => setAllowCustomNavigation(e.target.checked)}
+                          className="h-4 w-4 accent-amber-400"
+                        />
+                        Allow custom question navigation
+                      </label>
+                    </div>
+                  </div>
+                )}
+              </div>
+
+              {/* Result Reveal Policy */}
+              <div>
+                <label className="mb-1.5 block text-xs font-semibold text-slate-300">
+                  Result Reveal Policy
+                </label>
+                <select
+                  value={resultRevealPolicy}
+                  onChange={(e) => setResultRevealPolicy(e.target.value as ResultRevealPolicy)}
+                  className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 text-sm text-white outline-none focus:border-cyan-400"
+                >
+                  {(
+                    [
+                      'AFTER_ADMIN_PUBLISH',
+                      'AFTER_MATCH_END',
+                      'SCORE_ONLY',
+                      'IMMEDIATE',
+                    ] as const
+                  ).map((policy) => (
+                    <option key={policy} value={policy}>
+                      {formatRevealPolicy(policy)}
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </section>
+
+            {/* Right: Question Source Selection & Launch */}
+            <section className="surface-panel flex flex-col justify-between space-y-5 rounded-3xl p-6">
+              <div className="space-y-4">
+                <div className="flex items-center justify-between gap-2">
+                  <div>
+                    <h3 className="font-display text-lg font-bold text-white">Question Set</h3>
+                    <p className="text-xs text-slate-400">
+                      Snapshotted immutably into the GameRoom Durable Object
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setShowRawJson((v) => !v)}
+                    className="text-xs font-semibold text-cyan-300 hover:text-cyan-200"
+                  >
+                    {showRawJson ? 'Pick Saved Pack' : 'Edit Raw JSON'}
+                  </button>
+                </div>
+
+                {!showRawJson ? (
+                  <div className="space-y-2.5">
+                    <button
+                      type="button"
+                      onClick={() => setSelectedPackId('starter')}
+                      className={[
+                        'w-full rounded-2xl border p-4 text-left transition-colors',
+                        selectedPackId === 'starter'
+                          ? 'border-cyan-400/60 bg-cyan-500/12'
+                          : 'border-slate-800 bg-slate-900/40 hover:border-slate-700',
+                      ].join(' ')}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="font-semibold text-sm text-white">
+                          Built-in Starter Questions
+                        </span>
+                        <span className="font-mono text-xs text-cyan-200 tabular-nums">
+                          {STARTER_QUESTIONS.length} Qs
+                        </span>
+                      </div>
+                      <p className="mt-1 text-xs text-slate-400">
+                        4 validated engineering questions ready for instant dry-run testing
+                      </p>
+                    </button>
+
+                    {packs.map((pack) => (
+                      <button
+                        key={pack.packId}
+                        type="button"
+                        onClick={() => setSelectedPackId(pack.packId)}
+                        className={[
+                          'w-full rounded-2xl border p-4 text-left transition-colors',
+                          selectedPackId === pack.packId
+                            ? 'border-cyan-400/60 bg-cyan-500/12'
+                            : 'border-slate-800 bg-slate-900/40 hover:border-slate-700',
+                        ].join(' ')}
+                      >
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="truncate font-semibold text-sm text-white">
+                            {pack.title}
+                          </span>
+                          <span className="shrink-0 font-mono text-xs text-cyan-200 tabular-nums">
+                            {pack.questions.length} Qs
+                          </span>
+                        </div>
+                        <p className="mt-1 text-xs text-slate-400">{pack.topic}</p>
+                      </button>
+                    ))}
+
+                    <Button
+                      type="button"
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setActiveTab('questions')}
+                      leftIcon={<BookOpen className="h-3.5 w-3.5" />}
+                    >
+                      Author or import more packs in Question Bank →
+                    </Button>
+                  </div>
+                ) : (
+                  <div>
+                    <textarea
+                      value={customJsonText}
+                      onChange={(e) => setCustomJsonText(e.target.value)}
+                      rows={12}
+                      spellCheck={false}
+                      className="w-full rounded-2xl border border-slate-700/80 bg-[#060a15] p-3.5 font-mono text-xs leading-5 text-slate-200 outline-none focus:border-cyan-400"
+                    />
+                  </div>
+                )}
+              </div>
+
+              <div className="space-y-3 border-t border-slate-800/80 pt-5">
+                {activeMatchSummary && (
+                  <p className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3 text-xs text-amber-100">
+                    Note: Another match ({activeMatchSummary.title}) is currently active. The
+                    coordinator enforces one active competition at a time.
+                  </p>
+                )}
+                <Button type="submit" size="lg" fullWidth loading={busy}>
+                  Create Competition & Open Control
+                </Button>
+              </div>
+            </section>
+          </form>
+        )}
+
+        {/* TAB 3: LIVE CONTROL */}
+        {activeTab === 'live' && (
+          <div className="space-y-6">
+            {!selectedMatch ? (
+              <section className="surface-panel rounded-3xl p-10 text-center">
+                <Swords className="mx-auto h-10 w-10 text-cyan-300" />
+                <h2 className="mt-4 font-display text-xl font-bold text-white">
+                  No competition selected
+                </h2>
+                <p className="mx-auto mt-1.5 max-w-md text-sm text-slate-400">
+                  Pick an existing match from Overview or create a new Live Quiz / Tug of War
+                  competition to control it here.
+                </p>
+                <div className="mt-5 flex justify-center gap-2.5">
+                  <Button variant="primary" onClick={() => setActiveTab('create')}>
+                    Create Match
+                  </Button>
+                  <Button variant="secondary" onClick={() => setActiveTab('overview')}>
+                    View Matches
+                  </Button>
+                </div>
+              </section>
+            ) : (
+              <>
+                {/* Match Header & Host Lifecycle Controls */}
+                <section className="surface-panel rounded-3xl p-6">
+                  <div className="flex flex-wrap items-start justify-between gap-4 border-b border-slate-800/80 pb-5">
+                    <div>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <StatusBadge
+                          label={
+                            selectedMatch.engine.gameType === 'LIVE_QUIZ'
+                              ? 'Live Quiz'
+                              : 'Tug of War'
+                          }
+                          tone="cyan"
+                        />
+                        <StatusBadge
+                          label={
+                            selectedMatch.engine.mode === 'COMPETITION'
+                              ? 'Official Rules'
+                              : 'Custom Mode'
+                          }
+                          tone={selectedMatch.engine.mode === 'COMPETITION' ? 'emerald' : 'amber'}
+                        />
+                        <StatusBadge
+                          label={formatMatchStatus(selectedMatch.engine.status)}
+                          status={selectedMatch.engine.status}
+                          liveDot={selectedMatch.engine.status === 'IN_PROGRESS'}
+                        />
+                      </div>
+                      <h2 className="mt-2 font-display text-2xl font-extrabold text-white">
+                        {selectedMatch.engine.title}
+                      </h2>
+                      <p className="mt-1 font-mono text-xs text-slate-400">
+                        Match ID: {selectedMatch.engine.matchId} · Event Seq #
+                        {selectedMatch.engine.eventSeq}
+                      </p>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <ConnectionStatus
+                        state={mapConnectionState(hostRealtime.status)}
+                        detail={
+                          hostRealtime.status === 'connected'
+                            ? 'Host WS Live'
+                            : `Host WS ${hostRealtime.status}`
+                        }
+                      />
+                      <Link
+                        to={`/projector?matchId=${encodeURIComponent(selectedMatch.engine.matchId)}`}
+                      >
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          leftIcon={<MonitorPlay className="h-4 w-4" />}
+                        >
+                          Projector View
+                        </Button>
+                      </Link>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        disabled={busy}
+                        onClick={() => void openMatch(selectedMatch.engine.matchId, 'live')}
+                        leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                      >
+                        Sync
+                      </Button>
+                    </div>
+                  </div>
+
+                  {/* Quick Telemetry Strip */}
+                  <div className="mt-5 grid gap-3 sm:grid-cols-4">
+                    <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-4">
+                      <p className="text-xs text-slate-400">Question Progress</p>
+                      <p className="mt-1 font-mono text-xl font-bold text-white tabular-nums">
+                        {Math.max(0, selectedMatch.engine.currentQuestionIndex + 1)} /{' '}
+                        {selectedMatch.engine.questionCount}
+                      </p>
+                    </div>
+                    <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-4">
+                      <p className="text-xs text-slate-400">Participants Joined</p>
+                      <p className="mt-1 font-mono text-xl font-bold text-cyan-200 tabular-nums">
+                        {participants.length}
+                      </p>
+                    </div>
+                    <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-4">
+                      <p className="text-xs text-slate-400">Online Right Now</p>
+                      <p className="mt-1 font-mono text-xl font-bold text-emerald-300 tabular-nums">
+                        {participants.filter((p) => p.connected).length}
+                      </p>
+                    </div>
+                    <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-4">
+                      <p className="text-xs text-slate-400">Results Reveal</p>
+                      <p className="mt-1 text-sm font-semibold text-white">
+                        {selectedMatch.engine.resultsPublished ? 'Published' : 'Unpublished'}
+                      </p>
+                    </div>
+                  </div>
+
+                  {/* Lobby Reminder (Non-Auto-Start) */}
+                  {selectedMatch.engine.status === 'LOBBY' && lobbyElapsedSec >= 180 && (
+                    <div className="mt-4 rounded-2xl border border-amber-400/35 bg-amber-500/10 px-4 py-3 text-xs text-amber-100">
+                      Waiting room reminder: Lobby has been open for{' '}
+                      <span className="font-mono font-bold tabular-nums">
+                        {Math.floor(lobbyElapsedSec / 60)}m {lobbyElapsedSec % 60}s
+                      </span>
+                      . Matches never auto-start — click <strong>Start Match</strong> when ready.
+                    </div>
+                  )}
+
+                  {/* Primary Lifecycle Buttons */}
+                  <div className="mt-5 flex flex-wrap items-center gap-2.5">
+                    {availableCommands.map((ctrl) => (
+                      <Button
+                        key={ctrl.command}
+                        variant={ctrl.variant}
+                        disabled={busy}
+                        onClick={() => {
+                          if (ctrl.confirmText) {
+                            setPendingConfirm(ctrl);
+                          } else {
+                            void sendHostCommand(ctrl.command);
+                          }
+                        }}
+                      >
+                        {ctrl.label}
+                      </Button>
+                    ))}
+
+                    {['IN_PROGRESS', 'PAUSED'].includes(selectedMatch.engine.status) && (
+                      <Button
+                        variant="ghost"
+                        size="sm"
+                        disabled={busy}
+                        onClick={() =>
+                          void sendHostCommand('INTERRUPT_MATCH', {
+                            reason: interruptReason.trim() || 'Manual interruption',
+                          })
+                        }
+                      >
+                        Mark Interrupted
+                      </Button>
+                    )}
+                  </div>
+
+                  {/* Inline Destructive Confirmation Bar */}
+                  {pendingConfirm && (
+                    <div className="mt-4 flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4">
+                      <p className="text-xs font-medium text-rose-100">
+                        {pendingConfirm.confirmText}
+                      </p>
+                      <div className="flex items-center gap-2">
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          loading={busy}
+                          onClick={() => void sendHostCommand(pendingConfirm.command)}
+                        >
+                          Confirm {pendingConfirm.label}
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="ghost"
+                          onClick={() => setPendingConfirm(null)}
+                        >
+                          Cancel
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Interrupted Recovery Controls */}
+                  {selectedMatch.engine.status === 'INTERRUPTED' && (
+                    <div className="mt-5 rounded-2xl border border-rose-500/40 bg-rose-500/10 p-4">
+                      <p className="text-sm font-bold text-rose-100">
+                        Match Interrupted — Select Authoritative Recovery Action
+                      </p>
+                      <p className="mt-1 text-xs text-rose-200/80">
+                        Reason: {selectedMatch.engine.interruptedReason ?? 'Reported interruption'}
+                      </p>
+                      <div className="mt-3 flex flex-wrap gap-2">
+                        <Button
+                          size="sm"
+                          variant="emerald"
+                          disabled={busy}
+                          onClick={() =>
+                            void sendHostCommand('RECOVER_MATCH', {
+                              recoveryAction: 'RESUME_ROUND',
+                            })
+                          }
+                        >
+                          Resume Interrupted Round
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="secondary"
+                          disabled={busy}
+                          onClick={() =>
+                            void sendHostCommand('RECOVER_MATCH', {
+                              recoveryAction: 'CLOSE_ROUND_AND_CONTINUE',
+                            })
+                          }
+                        >
+                          Close Round & Continue
+                        </Button>
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={busy}
+                          onClick={() =>
+                            void sendHostCommand('RECOVER_MATCH', {
+                              recoveryAction: 'END_MATCH',
+                            })
+                          }
+                        >
+                          End Match Now
+                        </Button>
+                      </div>
+                    </div>
+                  )}
+
+                  {/* Custom Mode Navigation Jump */}
+                  {selectedMatch.engine.mode === 'CUSTOM' &&
+                    selectedMatch.engine.gameType === 'LIVE_QUIZ' &&
+                    selectedMatch.engine.status === 'IN_PROGRESS' && (
+                      <div className="mt-5 flex flex-wrap items-end gap-3 rounded-2xl border border-amber-400/25 bg-amber-500/8 p-4">
+                        <div className="w-48">
+                          <label className="mb-1 block text-xs font-medium text-amber-200">
+                            Custom Jump to Question
+                          </label>
+                          <select
+                            value={jumpQuestionIdx}
+                            onChange={(e) => setJumpQuestionIdx(Number(e.target.value))}
+                            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white"
+                          >
+                            {Array.from(
+                              { length: selectedMatch.engine.questionCount },
+                              (_, idx) => (
+                                <option key={idx} value={idx}>
+                                  Question #{idx + 1}
+                                </option>
+                              ),
+                            )}
+                          </select>
+                        </div>
+                        <Button
+                          size="sm"
+                          variant="amber"
+                          disabled={busy}
+                          onClick={() =>
+                            void sendHostCommand('NEXT_QUESTION', {
+                              questionIndex: jumpQuestionIdx,
+                            })
+                          }
+                        >
+                          Jump to Q#{jumpQuestionIdx + 1}
+                        </Button>
+                      </div>
+                    )}
+                </section>
+
+                {/* Live Tug of War 3D Rope */}
+                {selectedMatch.engine.tugState && (
+                  <TugOfWarRope3D
+                    tugState={selectedMatch.engine.tugState}
+                    participants={participants}
+                    matchStatus={selectedMatch.engine.status}
+                  />
+                )}
+
+                {/* QR Check-in + Participant Roster Grid */}
+                <div className="grid gap-6 lg:grid-cols-[320px_1fr]">
+                  <section className="surface-panel flex flex-col items-center justify-center rounded-3xl p-6">
+                    <h3 className="mb-4 font-display text-base font-bold text-white">
+                      Student Lobby QR
+                    </h3>
+                    <QrCodeCard url={joinUrl} matchId={selectedMatch.engine.matchId} />
+                    {['IN_PROGRESS', 'PAUSED'].includes(selectedMatch.engine.status) && (
+                      <div className="mt-5 w-full border-t border-slate-800/80 pt-4">
+                        <Input
+                          label="Interruption note (if needed)"
+                          value={interruptReason}
+                          onChange={(e) => setInterruptReason(e.target.value)}
+                          maxLength={200}
+                        />
+                      </div>
+                    )}
+                  </section>
+
+                  <section className="surface-panel rounded-3xl p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2">
+                        <Users className="h-4 w-4 text-cyan-300" />
+                        <h3 className="font-display text-base font-bold text-white">
+                          Participants ({participants.length})
+                        </h3>
+                      </div>
+                      <div className="relative w-full sm:w-56">
+                        <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                        <input
+                          type="search"
+                          value={participantFilter}
+                          onChange={(e) => setParticipantFilter(e.target.value)}
+                          placeholder="Search player or team…"
+                          className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] py-1.5 pr-3 pl-9 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                        />
+                      </div>
+                    </div>
+
+                    {filteredParticipants.length === 0 ? (
+                      <p className="mt-5 rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
+                        {participants.length === 0
+                          ? 'Participants appear live as soon as they join with the Match ID or QR code.'
+                          : 'No joined participants match your search.'}
+                      </p>
+                    ) : (
+                      <div className="mt-4 max-h-80 space-y-2 overflow-y-auto pr-1">
+                        {filteredParticipants.map((p) => (
+                          <div
+                            key={p.participantId}
+                            className="flex items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-[#080d1d] px-4 py-2.5"
+                          >
+                            <div className="min-w-0">
+                              <p className="truncate text-sm font-semibold text-white">
+                                {p.displayName}
+                              </p>
+                              <p className="text-xs text-slate-400">
+                                {p.teamId ? `Team ${p.teamId}` : 'Individual'} ·{' '}
+                                <span
+                                  className={p.connected ? 'text-emerald-300' : 'text-slate-500'}
+                                >
+                                  {p.connected ? 'Online' : 'Offline'}
+                                </span>
+                              </p>
+                            </div>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={busy}
+                              onClick={() => void handleRevokeParticipant(p)}
+                              leftIcon={<UserX className="h-3.5 w-3.5 text-rose-300" />}
+                            >
+                              Revoke
+                            </Button>
+                          </div>
+                        ))}
+                      </div>
+                    )}
+                  </section>
+                </div>
+
+                {/* Live Standings */}
+                {leaderboard.length > 0 && (
+                  <LeaderboardTable entries={leaderboard} title="Live Match Standings" />
+                )}
+              </>
+            )}
+          </div>
+        )}
+
+        {/* TAB 4: QUESTION BANK */}
+        {activeTab === 'questions' && (
+          <QuestionBankWorkspace
+            onPacksChanged={(updated) => setPacks([...updated])}
+            onUsePackInMatch={(pack) => {
+              setSelectedPackId(pack.packId);
+              setShowRawJson(false);
+              setMatchTitle(pack.title);
+              setActiveTab('create');
+              setNotice(`Loaded "${pack.title}" (${pack.questions.length} questions) into Match Creator.`);
+            }}
+          />
+        )}
+
+        {/* TAB 5: RESULTS & ARCHIVE */}
+        {activeTab === 'archive' && (
+          <div className="space-y-6">
+            <section className="surface-panel rounded-3xl p-6">
+              <div className="flex flex-wrap items-center justify-between gap-4">
+                <div>
+                  <h2 className="font-display text-xl font-bold text-white">
+                    Results & Permanent DynamoDB Archive
+                  </h2>
+                  <p className="mt-1 text-xs text-slate-400">
+                    Inspect authoritative publication state and Durable Object archive outbox
+                    delivery to Amazon DynamoDB.
+                  </p>
+                </div>
+
+                <div className="flex flex-wrap items-center gap-2">
+                  <select
+                    aria-label="Select competition to inspect archive"
+                    value={selectedMatch?.engine.matchId ?? ''}
+                    onChange={(e) => {
+                      if (e.target.value) void openMatch(e.target.value, 'archive');
+                    }}
+                    className="rounded-xl border border-slate-700/80 bg-[#080d1d] px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
+                  >
+                    <option value="">Select a match…</option>
+                    {matches.map((m) => (
+                      <option key={m.matchId} value={m.matchId}>
+                        {m.title} ({formatMatchStatus(m.status)})
+                      </option>
+                    ))}
+                  </select>
+                  {selectedMatch && (
+                    <Button
+                      size="sm"
+                      variant="secondary"
+                      onClick={() => void loadArchiveStatus(selectedMatch.engine.matchId)}
+                      leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
+                    >
+                      Refresh Outbox
+                    </Button>
+                  )}
+                </div>
+              </div>
+
+              {selectedMatch ? (
+                <div className="mt-6 grid gap-5 lg:grid-cols-2">
+                  {/* Match Summary & Publish */}
+                  <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="text-xs font-semibold text-cyan-300">Match Publication</span>
+                      <StatusBadge
+                        label={selectedMatch.engine.resultsPublished ? 'Published' : 'Unpublished'}
+                        tone={selectedMatch.engine.resultsPublished ? 'emerald' : 'amber'}
+                      />
+                    </div>
+                    <h3 className="font-display text-lg font-bold text-white">
+                      {selectedMatch.engine.title}
+                    </h3>
+                    <dl className="grid grid-cols-2 gap-3 pt-2 text-xs">
+                      <div>
+                        <dt className="text-slate-400">Status</dt>
+                        <dd className="mt-0.5 font-semibold text-white">
+                          {formatMatchStatus(selectedMatch.engine.status)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-400">Reveal Policy</dt>
+                        <dd className="mt-0.5 font-semibold text-white">
+                          {formatRevealPolicy(selectedMatch.engine.resultRevealPolicy)}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-400">Published Version</dt>
+                        <dd className="mt-0.5 font-mono text-white tabular-nums">
+                          v{selectedMatch.engine.publishedVersion}
+                        </dd>
+                      </div>
+                      <div>
+                        <dt className="text-slate-400">Ended At</dt>
+                        <dd className="mt-0.5 text-slate-200 tabular-nums">
+                          {formatTimestamp(selectedMatch.registry.endedAtMs)}
+                        </dd>
+                      </div>
+                    </dl>
+
+                    {selectedMatch.engine.status === 'COMPLETED' &&
+                      !selectedMatch.engine.resultsPublished && (
+                        <div className="pt-2">
+                          <Button
+                            variant="primary"
+                            size="sm"
+                            loading={busy}
+                            onClick={() => void sendHostCommand('PUBLISH_RESULTS')}
+                          >
+                            Publish Official Results
+                          </Button>
+                        </div>
+                      )}
+                  </div>
+
+                  {/* DynamoDB Outbox Telemetry */}
+                  <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-5 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <span className="flex items-center gap-2 text-xs font-semibold text-violet-300">
+                        <Database className="h-4 w-4" />
+                        DynamoDB Archive Outbox
+                      </span>
+                      {archiveOutbox ? (
+                        <StatusBadge
+                          label={archiveOutbox.status}
+                          tone={
+                            archiveOutbox.status === 'COMPLETED'
+                              ? 'emerald'
+                              : archiveOutbox.status === 'PERMANENT_FAILURE'
+                                ? 'rose'
+                                : 'amber'
+                          }
+                        />
+                      ) : (
+                        <StatusBadge label="Not Enqueued" tone="neutral" />
+                      )}
+                    </div>
+
+                    {archiveOutbox ? (
+                      <dl className="grid grid-cols-2 gap-3 text-xs">
+                        <div>
+                          <dt className="text-slate-400">Archive Attempts</dt>
+                          <dd className="mt-0.5 font-mono text-white tabular-nums">
+                            {archiveOutbox.attempts}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Publish Sync</dt>
+                          <dd className="mt-0.5 font-mono text-white">
+                            {archiveOutbox.publish_sync_status} ({archiveOutbox.publish_sync_attempts})
+                          </dd>
+                        </div>
+                        <div className="col-span-2">
+                          <dt className="text-slate-400">Archive Digest (SHA-256)</dt>
+                          <dd className="mt-0.5 truncate font-mono text-[11px] text-cyan-200">
+                            {archiveOutbox.archive_digest}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Completed At</dt>
+                          <dd className="mt-0.5 text-slate-200 tabular-nums">
+                            {formatTimestamp(archiveOutbox.completed_at_ms)}
+                          </dd>
+                        </div>
+                        <div>
+                          <dt className="text-slate-400">Last Error / Next Retry</dt>
+                          <dd className="mt-0.5 text-slate-200 tabular-nums">
+                            {archiveOutbox.last_error_code ?? 'None'} ·{' '}
+                            {formatTimestamp(archiveOutbox.next_retry_at_ms)}
+                          </dd>
+                        </div>
+                      </dl>
+                    ) : (
+                      <p className="text-xs leading-relaxed text-slate-400">
+                        No archive outbox record yet. Completed matches enqueue automatically into
+                        Durable Object SQLite and retry asynchronously via Cloudflare Alarms until
+                        archived in Amazon DynamoDB.
+                      </p>
+                    )}
+
+                    <p className="border-t border-slate-800/80 pt-3 text-[11px] leading-relaxed text-slate-400">
+                      Retries run automatically via Durable Object Alarms; failed archives never
+                      erase live match results. Historical DynamoDB query endpoints are not yet
+                      exposed in the Worker API.
+                    </p>
+                  </div>
+                </div>
+              ) : (
+                <p className="mt-6 rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
+                  Select a competition above to inspect its publication state and DynamoDB archive
+                  outbox status.
+                </p>
+              )}
+            </section>
+
+            {selectedMatch?.engine.tugState && (
+              <TugOfWarRope3D
+                tugState={selectedMatch.engine.tugState}
+                participants={participants}
+                matchStatus={selectedMatch.engine.status}
+              />
+            )}
+
+            {leaderboard.length > 0 && (
+              <LeaderboardTable entries={leaderboard} title="Final Match Standings" />
+            )}
+          </div>
+        )}
+      </div>
+    </AppShell>
+  );
 }
-function Alert({children}:{children:ReactNode}){return <p role="alert" className="rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-xs text-rose-200">{children}</p>}
-function Stat({icon,value,label}:{icon:ReactNode;value:number;label:string}){return <div className="rounded-2xl border border-white/10 bg-slate-950/65 p-4"><span className="text-cyan-300">{icon}</span><p className="mt-3 text-2xl font-black text-white">{value}</p><p className="text-xs text-slate-500">{label}</p></div>}
-function Metric({label,value}:{label:string;value:number}){return <div className="rounded-xl border border-white/10 bg-white/[.03] p-3"><p className="text-[10px] uppercase tracking-wider text-slate-500">{label}</p><p className="mt-1 text-xl font-bold text-white">{value}</p></div>}
-function controls(game:GameType,status:string){const c:{name:string;label:string;primary?:boolean}[]=[];if(status==='CREATED')c.push({name:'OPEN_LOBBY',label:'Open lobby'},{name:'CANCEL_MATCH',label:'Cancel competition'});if(status==='LOBBY')c.push({name:'START_MATCH',label:'Start match',primary:true},{name:'CANCEL_MATCH',label:'Cancel competition'});if(status==='IN_PROGRESS'){if(game==='LIVE_QUIZ')c.push({name:'NEXT_QUESTION',label:'Next question',primary:true});c.push({name:'PAUSE_MATCH',label:'Pause'},{name:'END_MATCH',label:'End match'});}if(status==='PAUSED')c.push({name:'RESUME_MATCH',label:'Resume',primary:true},{name:'END_MATCH',label:'End match'});if(status==='COMPLETED')c.push({name:'PUBLISH_RESULTS',label:'Publish results',primary:true});return c;}
+
+export default AdminAccessPage;

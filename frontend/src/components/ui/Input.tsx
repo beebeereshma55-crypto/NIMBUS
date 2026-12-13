@@ -22,7 +22,7 @@ export function Input({
 
   return (
     <div className="flex flex-col gap-1.5">
-      <label htmlFor={inputId} className="text-xs font-semibold uppercase tracking-wider text-slate-300">
+      <label htmlFor={inputId} className="text-xs font-semibold text-slate-300">
         {label}
       </label>
       <input
@@ -30,17 +30,17 @@ export function Input({
         aria-invalid={error ? true : undefined}
         aria-describedby={describedBy}
         className={[
-          'min-h-11 w-full rounded-xl bg-arena-bg/80 px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500',
-          'border transition-all duration-200 focus:ring-2 focus:ring-cyan-300/10 focus:shadow-[0_0_24px_-14px_rgba(34,211,238,.8)]',
+          'min-h-11 w-full rounded-xl bg-[#070c1b] px-3.5 py-2.5 text-sm text-slate-100 placeholder:text-slate-500',
+          'border transition-colors duration-150',
           error
-            ? 'border-rose-500/70 focus:border-rose-400'
+            ? 'border-rose-500/75 focus:border-rose-400'
             : 'border-slate-700/80 hover:border-slate-600 focus:border-cyan-400',
           className,
         ].join(' ')}
         {...rest}
       />
       {error ? (
-        <p id={errorId} role="alert" className="text-xs text-rose-400">
+        <p id={errorId} role="alert" className="text-xs text-rose-300">
           {error}
         </p>
       ) : null}

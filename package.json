@@ -1,0 +1,16 @@
+{
+  "name": "nimbus",
+  "version": "0.1.0",
+  "private": true,
+  "description": "NIMBUS Buildathon 2.0 real-time multiplayer competition platform",
+  "workspaces": [
+    "frontend"
+  ],
+  "scripts": {
+    "dev": "npm run dev --workspace=nimbus-frontend",
+    "build": "npm run build --workspace=nimbus-frontend",
+    "lint": "npm run typecheck --workspace=nimbus-frontend",
+    "typecheck": "npm run typecheck --workspace=nimbus-frontend",
+    "preview": "npm run preview --workspace=nimbus-frontend"
+  }
+}

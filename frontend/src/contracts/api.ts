@@ -246,3 +246,30 @@ export interface LocalQuestionPack {
   readonly updatedAtIso: string;
   readonly questions: readonly MatchQuestionInput[];
 }
+
+export interface ArchiveOutboxRecord {
+  readonly id: number;
+  readonly status: 'PENDING' | 'RETRY_PENDING' | 'COMPLETED' | 'PERMANENT_FAILURE';
+  readonly attempts: number;
+  readonly archive_digest: string;
+  readonly last_error_code: string | null;
+  readonly next_retry_at_ms: number | null;
+  readonly completed_at_ms: number | null;
+  readonly publish_sync_status: 'NONE' | 'PENDING' | 'RETRY_PENDING' | 'COMPLETED' | 'PERMANENT_FAILURE';
+  readonly publish_sync_attempts: number;
+  readonly publish_next_retry_at_ms: number | null;
+}
+
+export interface ArchiveStatusResponse {
+  readonly outbox: ArchiveOutboxRecord | null;
+}
+
+export interface RevokeSessionRequest {
+  readonly sessionId?: string;
+  readonly participantId?: string;
+}
+
+export interface RevokeSessionResponse {
+  readonly revokedCount: number;
+}
+
