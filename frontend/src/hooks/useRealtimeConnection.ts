@@ -10,6 +10,7 @@ import {
 export interface UseRealtimeConnectionOptions {
   readonly matchId: string | null;
   readonly credential: RealtimeCredential | null;
+  readonly baseUrl?: string;
   readonly onMessage?: (message: ServerWsMessage) => void;
   readonly onCredential?: (credential: RealtimeCredential) => void;
   readonly onFatalAuthError?: (detail: FatalWsAuthError) => void;
@@ -48,6 +49,7 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
     const client = new NimbusRealtimeClient({
       matchId: options.matchId,
       credential: initialCredential,
+      baseUrl: options.baseUrl,
       onStatus: (nextStatus) => {
         setStatus(nextStatus);
         if (nextStatus === 'connected') {
@@ -73,7 +75,7 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
       client.close();
       if (clientRef.current === client) clientRef.current = null;
     };
-  }, [options.matchId, hasCredential]);
+  }, [options.matchId, options.baseUrl, hasCredential]);
 
   const send = useCallback((message: Parameters<NimbusRealtimeClient['send']>[0]) => {
     return clientRef.current?.send(message) ?? false;

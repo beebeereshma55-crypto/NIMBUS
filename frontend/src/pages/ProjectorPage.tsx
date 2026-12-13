@@ -42,7 +42,7 @@ import {
   getAdminPrincipal,
   getAdminToken,
 } from '../lib/admin-session';
-import { NimbusApiClient } from '../lib/api-client';
+import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import {
   buildJoinLink,
   formatMatchStatus,
@@ -116,6 +116,7 @@ export function ProjectorPage() {
     async (matchId: string) => {
       setBusy(true);
       setError('');
+      setHostCredential(null);
       try {
         const details = await api.matchDetails<MatchDetails>(matchId);
         serverClock.synchronize(details.engine.serverNowMs);
@@ -308,14 +309,40 @@ export function ProjectorPage() {
     setBusy(true);
     setError('');
     try {
-      const latest = await api.matchDetails<MatchDetails>(selectedMatch.engine.matchId);
-      await api.sendHostCommand(selectedMatch.engine.matchId, {
-        commandId: makeCommandId(),
-        command,
-        expectedEventSeq: latest.engine.eventSeq,
-      });
-      const updated = await api.matchDetails<MatchDetails>(selectedMatch.engine.matchId);
+      const targetMatchId = selectedMatch.engine.matchId;
+      const submitWithFreshSeq = async () => {
+        const latest = await api.matchDetails<MatchDetails>(targetMatchId);
+        return api.sendHostCommand(targetMatchId, {
+          commandId: makeCommandId(),
+          command,
+          expectedEventSeq: latest.engine.eventSeq,
+        });
+      };
+
+      try {
+        await submitWithFreshSeq();
+      } catch (err) {
+        if (err instanceof ApiClientError && err.code === 'INVALID_COMMAND_VERSION') {
+          await submitWithFreshSeq();
+        } else {
+          throw err;
+        }
+      }
+
+      const updated = await api.matchDetails<MatchDetails>(targetMatchId);
       setSelectedMatch(updated);
+      if (
+        ['END_MATCH', 'PUBLISH_RESULTS'].includes(command) ||
+        updated.engine.status === 'COMPLETED'
+      ) {
+        try {
+          const results = await api.matchResults(targetMatchId);
+          setLeaderboard([...results.leaderboard]);
+          setSelectedMatch((cur) => (cur ? { ...cur, engine: results.engine } : cur));
+        } catch {
+          // Retain current projector snapshot if results endpoint is unavailable.
+        }
+      }
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Host command failed.');
     } finally {

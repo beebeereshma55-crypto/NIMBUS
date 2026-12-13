@@ -7,6 +7,7 @@ import {
   type ClientWsMessage,
   type ServerWsMessage,
 } from '../contracts/ws';
+import { resolveApiBaseUrl } from './api-client';
 import { serverClock } from './server-clock';
 
 export { MAX_WS_INBOUND_MESSAGE_BYTES, MAX_WS_OUTBOUND_MESSAGE_BYTES };
@@ -154,11 +155,26 @@ function createMessageId(): string {
   return `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 12)}`;
 }
 
-function socketUrl(baseUrl: string | undefined, matchId: string): string {
+export function resolveMatchWebSocketUrl(
+  baseUrl: string | undefined,
+  matchId: string,
+  fallbackOrigin?: string,
+): string {
+  const configuredBase = resolveApiBaseUrl(baseUrl);
   const source =
-    baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
+    configuredBase ||
+    fallbackOrigin ||
+    (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
   const url = new URL(`/api/matches/${encodeURIComponent(matchId)}/ws`, source);
-  url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
+  if (url.protocol === 'https:' || url.protocol === 'wss:') {
+    url.protocol = 'wss:';
+  } else if (url.protocol === 'http:' || url.protocol === 'ws:') {
+    url.protocol = 'ws:';
+  } else {
+    throw new Error(`Unsupported WebSocket base URL protocol: ${url.protocol}`);
+  }
+  url.search = '';
+  url.hash = '';
   return url.toString();
 }
 
@@ -216,7 +232,7 @@ export class NimbusRealtimeClient {
     }
     this.setStatus(this.reconnectAttempts === 0 ? 'connecting' : 'reconnecting');
 
-    const url = socketUrl(this.options.baseUrl, this.options.matchId);
+    const url = resolveMatchWebSocketUrl(this.options.baseUrl, this.options.matchId);
     let socket: WebSocketLike;
     try {
       socket = this.options.createSocket

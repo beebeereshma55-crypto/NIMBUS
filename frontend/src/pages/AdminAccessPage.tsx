@@ -233,8 +233,7 @@ export function AdminAccessPage() {
   // Verify active admin session via in-memory Bearer token or HttpOnly session cookie across reloads
   useEffect(() => {
     let cancelled = false;
-    const saved = getAdminToken();
-    const candidate = new NimbusApiClient({ getAccessToken: () => saved ?? getAdminToken() });
+    const candidate = new NimbusApiClient({ getAccessToken: () => getAdminToken() });
     setCheckingSession(true);
     void candidate
       .adminMe()
@@ -422,6 +421,7 @@ export function AdminAccessPage() {
       setBusy(true);
       setError('');
       setPendingConfirm(null);
+      setHostCredential(null);
       try {
         const details = await client.matchDetails<MatchDetails>(matchId);
         setSelectedMatch(details);
@@ -729,8 +729,22 @@ export function AdminAccessPage() {
       const updated = await api.matchDetails<MatchDetails>(targetMatchId);
       setSelectedMatch(updated);
       await refreshMatches(api);
-      if (['END_MATCH', 'PUBLISH_RESULTS', 'RECOVER_MATCH'].includes(command)) {
-        void loadArchiveStatus(selectedMatch.engine.matchId, api);
+      if (
+        ['END_MATCH', 'PUBLISH_RESULTS', 'RECOVER_MATCH'].includes(command) ||
+        updated.engine.status === 'COMPLETED'
+      ) {
+        if (['COMPLETED', 'CANCELLED'].includes(updated.engine.status)) {
+          try {
+            const results = await api.matchResults(targetMatchId);
+            setLeaderboard([...results.leaderboard]);
+            setArchiveOutbox(results.outbox ?? null);
+            setSelectedMatch((cur) => (cur ? { ...cur, engine: results.engine } : cur));
+          } catch {
+            void loadArchiveStatus(targetMatchId, api);
+          }
+        } else {
+          void loadArchiveStatus(targetMatchId, api);
+        }
       }
       setNotice(`${command.replaceAll('_', ' ')} executed successfully.`);
     } catch (err) {

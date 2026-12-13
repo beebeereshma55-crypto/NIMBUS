@@ -452,6 +452,7 @@ export function QuestionBankWorkspace({
     const next = [copy, ...packs];
     persistPacks(next);
     selectPack(copy);
+    void apiClient.upsertQuestionPack(copy).catch(() => undefined);
     setNotice(`Duplicated "${pack.title}" into a new saved pack.`);
   }
 

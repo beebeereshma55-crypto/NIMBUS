@@ -6,6 +6,7 @@ import {
   MAX_WS_INBOUND_MESSAGE_BYTES,
   MAX_WS_OUTBOUND_MESSAGE_BYTES,
   NimbusRealtimeClient,
+  resolveMatchWebSocketUrl,
   type FatalWsAuthError,
   type RealtimeStatus,
   type WebSocketLike,
@@ -243,3 +244,53 @@ test('classifyWsClose distinguishes fatal auth, protocol overflow, and recoverab
   assert.equal(classifyWsClose(1006, '').action, 'reconnect');
   assert.equal(classifyWsClose(4008, 'Authentication timeout').action, 'reconnect');
 });
+
+test('resolveMatchWebSocketUrl builds wss:// match endpoint without query parameters', () => {
+  const workerBase = 'https://nimbus-realtime-worker.mvishnuvardhan2229.workers.dev';
+  assert.equal(
+    resolveMatchWebSocketUrl(workerBase, 'match_alpha_01'),
+    'wss://nimbus-realtime-worker.mvishnuvardhan2229.workers.dev/api/matches/match_alpha_01/ws',
+  );
+  assert.equal(
+    resolveMatchWebSocketUrl(`${workerBase}/?token=forbidden`, 'match_alpha_01'),
+    'wss://nimbus-realtime-worker.mvishnuvardhan2229.workers.dev/api/matches/match_alpha_01/ws',
+  );
+  assert.equal(
+    resolveMatchWebSocketUrl(
+      'wss://nimbus-realtime-worker.mvishnuvardhan2229.workers.dev',
+      'match_alpha_01',
+    ),
+    'wss://nimbus-realtime-worker.mvishnuvardhan2229.workers.dev/api/matches/match_alpha_01/ws',
+  );
+  assert.equal(
+    resolveMatchWebSocketUrl('http://127.0.0.1:8787', 'match_local_01'),
+    'ws://127.0.0.1:8787/api/matches/match_local_01/ws',
+  );
+
+  // Verify NimbusRealtimeClient passes the exact wss:// URL to createSocket and authenticates via auth.hello frame
+  const openedUrls: string[] = [];
+  const sockets: MockSocket[] = [];
+  const client = new NimbusRealtimeClient({
+    matchId: 'match_alpha_01',
+    credential: { type: 'session', token: 'st_session_token_1234567890abcdef' },
+    baseUrl: workerBase,
+    createSocket: (url) => {
+      openedUrls.push(url);
+      const s = new MockSocket();
+      sockets.push(s);
+      return s;
+    },
+  });
+  client.connect();
+  sockets[0].emitOpen();
+
+  assert.deepEqual(openedUrls, [
+    'wss://nimbus-realtime-worker.mvishnuvardhan2229.workers.dev/api/matches/match_alpha_01/ws',
+  ]);
+  assert.equal(sockets[0].sent.length, 1);
+  const authFrame = JSON.parse(sockets[0].sent[0]) as { type: string; sessionToken?: string };
+  assert.equal(authFrame.type, 'auth.hello');
+  assert.equal(authFrame.sessionToken, 'st_session_token_1234567890abcdef');
+  client.close();
+});
+

@@ -38,13 +38,30 @@ export interface ApiClientOptions {
   readonly fetchImpl?: typeof fetch;
 }
 
+function readEnvApiBaseUrl(): string {
+  try {
+    const value = import.meta.env.VITE_API_BASE_URL;
+    return typeof value === 'string' ? value : '';
+  } catch {
+    return '';
+  }
+}
+
+export function resolveApiBaseUrl(
+  explicitBaseUrl?: string,
+  envBaseUrl: string = readEnvApiBaseUrl(),
+): string {
+  const candidate = explicitBaseUrl !== undefined ? explicitBaseUrl : envBaseUrl;
+  return candidate.trim().replace(/\/+$/, '');
+}
+
 export class NimbusApiClient {
   private readonly baseUrl: string;
   private readonly getAccessToken?: ApiClientOptions['getAccessToken'];
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: ApiClientOptions = {}) {
-    this.baseUrl = (options.baseUrl ?? '').replace(/\/$/, '');
+    this.baseUrl = resolveApiBaseUrl(options.baseUrl);
     this.getAccessToken = options.getAccessToken;
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
   }
@@ -70,7 +87,7 @@ export class NimbusApiClient {
       response = await this.fetchImpl(`${this.baseUrl}${path}`, {
         ...init,
         headers,
-        credentials: 'same-origin',
+        credentials: 'include',
         cache: 'no-store',
       });
     } catch {
