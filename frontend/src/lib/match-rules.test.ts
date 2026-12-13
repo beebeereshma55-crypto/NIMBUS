@@ -309,3 +309,90 @@ test('classifyAdminMatchResultsState accurately separates available, loading, ar
     'not_completed',
   );
 });
+
+test('buildCreateMatchPayload enforces Official PDF Tug +1 scoring, Tug Unique allocation, and 4 scoring profiles', () => {
+  const officialTug = buildCreateMatchPayload({
+    requestId: 'req_tug_official_01',
+    title: 'Official Tug',
+    gameType: 'TUG_OF_WAR',
+    mode: 'COMPETITION',
+    resultRevealPolicy: 'AFTER_ADMIN_PUBLISH',
+    officialTimeLimitSec: 60,
+    maxParticipants: 10,
+    questions: [
+      {
+        questionId: 'q_01',
+        orderIndex: 0,
+        prompt: 'Tug Q',
+        options: [
+          { optionId: 'a', label: 'Yes' },
+          { optionId: 'b', label: 'No' },
+        ],
+        correctOptionId: 'a',
+        explanation: '',
+        timeLimitSec: 30,
+        basePoints: 500, // Should normalize to +1 in Competition Mode Tug of War
+      },
+    ],
+  });
+  assert.equal(officialTug.questions[0].basePoints, 1);
+  assert.equal(officialTug.config?.questionDistributionMode, 'SHARED_SET');
+
+  const uniqueTug = buildCreateMatchPayload({
+    requestId: 'req_tug_unique_01',
+    title: 'Unique Tug',
+    gameType: 'TUG_OF_WAR',
+    mode: 'CUSTOM',
+    resultRevealPolicy: 'WINNERS_ONLY',
+    officialTimeLimitSec: 60,
+    maxParticipants: 10,
+    questionDistributionMode: 'UNIQUE_PER_PLAYER',
+    questions: [
+      {
+        questionId: 'q_02',
+        orderIndex: 0,
+        questionType: 'EXACT_MATCH',
+        prompt: 'Blank Q',
+        options: [],
+        correctOptionId: 'SQLite',
+        acceptedAnswers: ['SQLite'],
+        explanation: '',
+        timeLimitSec: 30,
+        basePoints: 10,
+      },
+    ],
+  });
+  assert.equal(uniqueTug.config?.questionDistributionMode, 'UNIQUE_PER_PLAYER');
+  assert.equal(uniqueTug.resultRevealPolicy, 'WINNERS_ONLY');
+  assert.equal(uniqueTug.questions[0].basePoints, 10);
+
+  const speedQuiz = buildCreateMatchPayload({
+    requestId: 'req_speed_01',
+    title: 'Speed Quiz',
+    gameType: 'LIVE_QUIZ',
+    mode: 'CUSTOM',
+    resultRevealPolicy: 'IMMEDIATE',
+    officialTimeLimitSec: 60,
+    maxParticipants: 200,
+    questions: [
+      {
+        questionId: 'q_03',
+        orderIndex: 0,
+        prompt: 'Speed',
+        options: [
+          { optionId: 'a', label: 'A' },
+          { optionId: 'b', label: 'B' },
+        ],
+        correctOptionId: 'a',
+        explanation: '',
+        timeLimitSec: 45,
+        basePoints: 250,
+      },
+    ],
+    customOptions: {
+      scoringProfile: 'ACCURACY_PLUS_SPEED',
+    },
+  });
+  assert.equal(speedQuiz.config?.customConfig?.scoringProfile, 'ACCURACY_PLUS_SPEED');
+  assert.equal(speedQuiz.config?.customConfig?.negativeMarkingMilli, 0);
+});

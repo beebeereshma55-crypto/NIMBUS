@@ -8,6 +8,7 @@ import { verifyAdminToken } from '../auth/admin-auth';
 import { generateSafeId, generateSecureToken, sha256Hex } from '../auth/tokens';
 import { createWorkerDynamoContext } from '../aws/dynamodb-client';
 import {
+  evaluateExactMatchAnswer,
   isAnswerRevealVisibleForPolicy,
   isScoreVisibleForPolicy,
   OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
@@ -18,6 +19,7 @@ import {
   validateHostCommandRules,
   type CustomQuizRulesConfig,
   type OfficialLiveQuizTimerSec,
+  type QuestionType,
 } from '../engine/live-quiz-rules';
 import {
   assertParticipantExpectedQuestion,
@@ -61,6 +63,7 @@ import type { WorkerEnv } from '../env';
 import {
   HostLifecycleCommandSchema,
   JoinMatchRequestSchema,
+  ParticipantMyResultsRequestSchema,
   ReconnectHttpRequestSchema,
   RevokeSessionRequestSchema,
 } from '../protocol/http-schemas';
@@ -102,7 +105,7 @@ interface MatchStateRow extends Record<string, unknown> {
   game_type: 'LIVE_QUIZ' | 'TUG_OF_WAR';
   mode: 'COMPETITION' | 'CUSTOM';
   status: MatchStatus;
-  result_reveal_policy: 'IMMEDIATE' | 'SCORE_ONLY' | 'AFTER_MATCH_END' | 'AFTER_ADMIN_PUBLISH';
+  result_reveal_policy: 'IMMEDIATE' | 'SCORE_ONLY' | 'AFTER_MATCH_END' | 'AFTER_ADMIN_PUBLISH' | 'WINNERS_ONLY';
   results_published: number;
   results_published_at_ms: number | null;
   published_version: number;
@@ -124,9 +127,12 @@ interface MatchStateRow extends Record<string, unknown> {
 interface QuestionRow extends Record<string, unknown> {
   question_index: number;
   question_id: string;
+  question_type?: QuestionType;
+  topic?: string | null;
   prompt: string;
   options_json: string;
   correct_option_id: string;
+  accepted_answers_json?: string | null;
   explanation: string;
   time_limit_sec: number;
   base_points: number;
@@ -233,6 +239,8 @@ function toPublicQuestion(q: QuestionRow): PublicQuestionView {
   return {
     questionIndex: q.question_index,
     questionId: q.question_id,
+    questionType: q.question_type ?? 'MULTIPLE_CHOICE',
+    ...(q.topic ? { topic: q.topic } : {}),
     prompt: q.prompt,
     options: JSON.parse(q.options_json) as Array<{ optionId: string; label: string }>,
     timeLimitSec: q.time_limit_sec,
@@ -311,13 +319,30 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       officialTimeLimitSec: parsed.officialTimeLimitSec ?? null,
       maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
       questionDistributionMode: parsed.questionDistributionMode ?? 'SHARED_SET',
-      customConfig: parsed.customConfig ?? {
-        negativeMarkingMilli: 0,
-        allowAnswerChange: false,
-        allowCustomNavigation: false,
-        wholeQuizTimerSec: null,
-        maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
-      },
+      customConfig: parsed.customConfig
+        ? {
+            scoringProfile:
+              parsed.customConfig.scoringProfile ??
+              (parsed.customConfig.negativeMarkingMilli > 0
+                ? 'ACCURACY_NEGATIVE'
+                : 'ACCURACY_ONLY'),
+            negativeMarkingMilli: parsed.customConfig.negativeMarkingMilli ?? 0,
+            allowAnswerChange: parsed.customConfig.allowAnswerChange ?? false,
+            allowCustomNavigation: parsed.customConfig.allowCustomNavigation ?? false,
+            wholeQuizTimerSec: parsed.customConfig.wholeQuizTimerSec ?? null,
+            maxParticipants:
+              parsed.customConfig.maxParticipants ??
+              parsed.maxParticipants ??
+              OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
+          }
+        : {
+            scoringProfile: 'OFFICIAL_PDF',
+            negativeMarkingMilli: 0,
+            allowAnswerChange: false,
+            allowCustomNavigation: false,
+            wholeQuizTimerSec: null,
+            maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
+          },
     };
   }
 
@@ -570,6 +595,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     );
 
     if ((options?.includePlayers ?? true) && this.canRevealScoresToPlayer(state)) {
+      const playerEntries =
+        state.result_reveal_policy === 'WINNERS_ONLY'
+          ? fullEntries.filter((entry) => entry.rank <= 3)
+          : fullEntries.slice(0, MAX_PLAYER_LEADERBOARD_ENTRIES);
       this.broadcastMessage(
         {
           protocolVersion: WS_PROTOCOL_VERSION,
@@ -577,7 +606,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           matchId: state.match_id,
           type: 'leaderboard.updated',
           eventSeq: state.event_seq,
-          entries: fullEntries.slice(0, MAX_PLAYER_LEADERBOARD_ENTRIES),
+          entries: playerEntries,
           ...(tugState ? { tugState } : {}),
         },
         'PLAYER',
@@ -671,16 +700,25 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       .exec<AcceptedAnswerRow>('SELECT * FROM accepted_answers ORDER BY question_index ASC')
       .toArray();
 
-    const snapshotQuestions: QuestionSnapshotItem[] = questions.map((q) => ({
-      questionId: q.question_id,
-      orderIndex: q.question_index,
-      prompt: q.prompt,
-      options: JSON.parse(q.options_json) as Array<{ optionId: string; label: string }>,
-      correctOptionId: q.correct_option_id,
-      explanation: q.explanation,
-      timeLimitSec: q.time_limit_sec,
-      basePoints: q.base_points,
-    }));
+    const snapshotQuestions: QuestionSnapshotItem[] = questions.map((q) => {
+      const qType = q.question_type ?? 'MULTIPLE_CHOICE';
+      const acceptedAnswers = q.accepted_answers_json
+        ? (JSON.parse(q.accepted_answers_json) as string[])
+        : undefined;
+      return {
+        questionId: q.question_id,
+        orderIndex: q.question_index,
+        ...(qType !== 'MULTIPLE_CHOICE' ? { questionType: qType } : {}),
+        ...(q.topic ? { topic: q.topic } : {}),
+        prompt: q.prompt,
+        options: JSON.parse(q.options_json) as Array<{ optionId: string; label: string }>,
+        correctOptionId: q.correct_option_id,
+        ...(acceptedAnswers ? { acceptedAnswers } : {}),
+        explanation: q.explanation,
+        timeLimitSec: q.time_limit_sec,
+        basePoints: q.base_points,
+      };
+    });
 
     const answersByParticipantId: Record<string, AnswerRecord[]> = {};
     for (const p of participants) {
@@ -850,7 +888,9 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       role === 'HOST'
         ? this.buildLeaderboard(true)
         : revealScores && state.status !== 'CREATED' && state.status !== 'LOBBY'
-          ? this.buildLeaderboard(true).slice(0, MAX_PLAYER_LEADERBOARD_ENTRIES)
+          ? state.result_reveal_policy === 'WINNERS_ONLY'
+            ? this.buildLeaderboard(true).filter((entry) => entry.rank <= 3)
+            : this.buildLeaderboard(true).slice(0, MAX_PLAYER_LEADERBOARD_ENTRIES)
           : [];
 
     const tugState =
@@ -1031,12 +1071,36 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       if (seenOrderIdx.has(q.orderIndex)) {
         throw new GameRoomError('DUPLICATE_ORDER_INDEX', `Duplicate orderIndex: ${q.orderIndex}`, 400);
       }
-      if (!q.options.some((o) => o.optionId === q.correctOptionId)) {
-        throw new GameRoomError(
-          'INVALID_CORRECT_OPTION',
-          `correctOptionId "${q.correctOptionId}" not present in options for "${q.questionId}"`,
-          400,
-        );
+      const qType = q.questionType ?? 'MULTIPLE_CHOICE';
+      if (qType === 'MULTIPLE_CHOICE') {
+        if (q.options.length < 2) {
+          throw new GameRoomError(
+            'INVALID_QUESTION_OPTIONS',
+            `Multiple choice question "${q.questionId}" requires at least 2 options`,
+            400,
+          );
+        }
+        if (!q.options.some((o) => o.optionId === q.correctOptionId)) {
+          throw new GameRoomError(
+            'INVALID_CORRECT_OPTION',
+            `correctOptionId "${q.correctOptionId}" not present in options for "${q.questionId}"`,
+            400,
+          );
+        }
+      } else {
+        const accepted = (q.acceptedAnswers && q.acceptedAnswers.length > 0
+          ? q.acceptedAnswers
+          : [q.correctOptionId]
+        )
+          .map((a) => a.trim())
+          .filter((a) => a.length > 0);
+        if (accepted.length === 0) {
+          throw new GameRoomError(
+            'INVALID_EXACT_MATCH_ANSWER',
+            `Exact-match question "${q.questionId}" requires at least one non-empty accepted answer`,
+            400,
+          );
+        }
       }
       seenQIds.add(q.questionId);
       seenOrderIdx.add(q.orderIndex);
@@ -1053,7 +1117,15 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         const tugRules = resolveTugOfWarMatchRules(params.payload);
         resolvedMaxParticipants = tugRules.maxTotalPlayers;
         resolvedCustomConfig = {
-          negativeMarkingMilli: 0,
+          scoringProfile:
+            params.payload.mode === 'CUSTOM'
+              ? (params.payload.config?.customConfig?.scoringProfile ?? 'ACCURACY_ONLY')
+              : 'OFFICIAL_PDF',
+          negativeMarkingMilli:
+            params.payload.mode === 'CUSTOM' &&
+            params.payload.config?.customConfig?.scoringProfile === 'ACCURACY_NEGATIVE'
+              ? (params.payload.config.customConfig.negativeMarkingMilli ?? 0)
+              : 0,
           allowAnswerChange: false,
           allowCustomNavigation: false,
           wholeQuizTimerSec: null,
@@ -1126,16 +1198,29 @@ export class GameRoom extends DurableObject<WorkerEnv> {
 
       for (let i = 0; i < orderedQuestions.length; i++) {
         const q = orderedQuestions[i];
+        const qType = q.questionType ?? 'MULTIPLE_CHOICE';
+        const acceptedAnswers =
+          qType === 'EXACT_MATCH'
+            ? (q.acceptedAnswers && q.acceptedAnswers.length > 0
+                ? q.acceptedAnswers
+                : [q.correctOptionId]
+              )
+                .map((a) => a.trim())
+                .filter((a) => a.length > 0)
+            : null;
         this.sql.exec(
           `INSERT INTO match_questions (
-            question_index, question_id, prompt, options_json,
-            correct_option_id, explanation, time_limit_sec, base_points
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+            question_index, question_id, question_type, topic, prompt, options_json,
+            correct_option_id, accepted_answers_json, explanation, time_limit_sec, base_points
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           i,
           q.questionId,
+          qType,
+          q.topic?.trim() || null,
           q.prompt,
-          JSON.stringify(q.options),
-          q.correctOptionId,
+          JSON.stringify(qType === 'EXACT_MATCH' ? [] : q.options),
+          qType === 'EXACT_MATCH' ? (acceptedAnswers?.[0] ?? q.correctOptionId.trim()) : q.correctOptionId,
+          acceptedAnswers ? JSON.stringify(acceptedAnswers) : null,
           q.explanation,
           q.timeLimitSec,
           q.basePoints,
@@ -2753,14 +2838,39 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         };
       }
       const question = qRows[0];
-      const options = JSON.parse(question.options_json) as Array<{ optionId: string }>;
-      if (!options.some((o) => o.optionId === params.selectedOptionId)) {
-        return {
-          accepted: false as const,
-          eventSeq: state.event_seq,
-          reasonCode: 'INVALID_OPTION',
-          message: 'Selected option is not valid for this question',
-        };
+      const questionType: QuestionType = question.question_type ?? 'MULTIPLE_CHOICE';
+      let normalizedSubmittedSelection = params.selectedOptionId;
+      let isCorrectRaw = false;
+
+      if (questionType === 'EXACT_MATCH') {
+        const trimmed = params.selectedOptionId.trim();
+        if (trimmed.length === 0 || trimmed.length > 256) {
+          return {
+            accepted: false as const,
+            eventSeq: state.event_seq,
+            reasonCode: 'INVALID_OPTION',
+            message: 'Exact-match answer must be between 1 and 256 characters',
+          };
+        }
+        normalizedSubmittedSelection = trimmed;
+        const acceptedList = question.accepted_answers_json
+          ? (JSON.parse(question.accepted_answers_json) as string[])
+          : [question.correct_option_id];
+        isCorrectRaw = evaluateExactMatchAnswer({
+          submittedText: trimmed,
+          acceptedAnswers: acceptedList,
+        });
+      } else {
+        const options = JSON.parse(question.options_json) as Array<{ optionId: string }>;
+        if (!options.some((o) => o.optionId === params.selectedOptionId)) {
+          return {
+            accepted: false as const,
+            eventSeq: state.event_seq,
+            reasonCode: 'INVALID_OPTION',
+            message: 'Selected option is not valid for this question',
+          };
+        }
+        isCorrectRaw = params.selectedOptionId === question.correct_option_id;
       }
 
       // 2. Duplicate answer or isolated Custom Mode answer change check
@@ -2783,18 +2893,31 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       }
 
       // 3. Server-authoritative scoring: Competition Mode vs isolated Custom Mode vs Tug of War
-      const isCorrectRaw = params.selectedOptionId === question.correct_option_id;
       const scored =
         state.game_type === 'TUG_OF_WAR' && tugParticipant
-          ? scoreTugOfWarAnswer({
-              isCorrect: isCorrectRaw,
-              basePoints: question.base_points,
-              questionStartedAtMs:
-                tugParticipant.current_question_started_at_ms ?? round.started_at_ms ?? nowMs,
-              acceptedAtMs: nowMs,
-              timeLimitSec: question.time_limit_sec,
-              deadlineAtMs: round.deadline_at_ms,
-            })
+          ? (() => {
+              const tugBase = scoreTugOfWarAnswer({
+                isCorrect: isCorrectRaw,
+                basePoints: question.base_points,
+                questionStartedAtMs:
+                  tugParticipant.current_question_started_at_ms ?? round.started_at_ms ?? nowMs,
+                acceptedAtMs: nowMs,
+                timeLimitSec: question.time_limit_sec,
+                deadlineAtMs: round.deadline_at_ms,
+              });
+              if (
+                !isCorrectRaw &&
+                state.mode === 'CUSTOM' &&
+                config.customConfig.scoringProfile === 'ACCURACY_NEGATIVE' &&
+                config.customConfig.negativeMarkingMilli > 0
+              ) {
+                return {
+                  ...tugBase,
+                  scoreDeltaMilli: -config.customConfig.negativeMarkingMilli,
+                };
+              }
+              return tugBase;
+            })()
           : state.mode === 'COMPETITION' && state.game_type === 'LIVE_QUIZ'
             ? scoreOfficialLiveQuizAnswer({
                 isCorrect: isCorrectRaw,
@@ -2838,7 +2961,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
            SET selected_option_id = ?, is_correct = ?, score_delta_milli = ?,
                answer_duration_ms = ?, accepted_at_ms = ?, idempotency_key = ?
            WHERE answer_id = ?`,
-          params.selectedOptionId,
+          normalizedSubmittedSelection,
           isCorrect ? 1 : 0,
           scoreDeltaMilli,
           durationMs,
@@ -2871,7 +2994,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           params.participantId,
           params.questionId,
           question.question_index,
-          params.selectedOptionId,
+          normalizedSubmittedSelection,
           isCorrect ? 1 : 0,
           scoreDeltaMilli,
           durationMs,
@@ -3022,6 +3145,198 @@ export class GameRoom extends DurableObject<WorkerEnv> {
   public async getArchiveOutboxStatus(): Promise<OutboxRow | null> {
     const rows = this.sql.exec<OutboxRow>('SELECT * FROM archive_outbox WHERE id = 1').toArray();
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Admin-only authoritative results snapshot from GameRoom SQLite, available during
+   * and after match completion regardless of whether live host WebSockets are open.
+   */
+  public async getAdminMatchResults(): Promise<{
+    readonly engine: EngineSnapshotView;
+    readonly leaderboard: LeaderboardEntryView[];
+    readonly outbox: OutboxRow | null;
+    readonly questions: Array<{
+      readonly questionIndex: number;
+      readonly questionId: string;
+      readonly questionType: QuestionType;
+      readonly topic: string | null;
+      readonly prompt: string;
+      readonly timeLimitSec: number;
+      readonly basePoints: number;
+    }>;
+  }> {
+    const engine = await this.getEngineSnapshot();
+    const leaderboard = this.buildLeaderboard(true);
+    const outbox = await this.getArchiveOutboxStatus();
+    const questions = this.sql
+      .exec<QuestionRow>('SELECT * FROM match_questions ORDER BY question_index ASC')
+      .toArray()
+      .map((q) => ({
+        questionIndex: q.question_index,
+        questionId: q.question_id,
+        questionType: q.question_type ?? 'MULTIPLE_CHOICE',
+        topic: q.topic ?? null,
+        prompt: q.prompt,
+        timeLimitSec: q.time_limit_sec,
+        basePoints: q.base_points,
+      }));
+    return { engine, leaderboard, outbox, questions };
+  }
+
+  /**
+   * Participant-authenticated personal score, rank, and question-by-question review,
+   * strictly enforcing resultRevealPolicy (including SCORE_ONLY and WINNERS_ONLY).
+   */
+  public async getParticipantResults(rawBody: unknown): Promise<{
+    readonly matchId: string;
+    readonly title: string;
+    readonly gameType: 'LIVE_QUIZ' | 'TUG_OF_WAR';
+    readonly mode: 'COMPETITION' | 'CUSTOM';
+    readonly status: MatchStatus;
+    readonly resultRevealPolicy: MatchStateRow['result_reveal_policy'];
+    readonly resultsPublished: boolean;
+    readonly revealed: boolean;
+    readonly answersRevealed: boolean;
+    readonly myResult: (PublicParticipantView & {
+      readonly rank: number | null;
+      readonly totalParticipants: number;
+    }) | null;
+    readonly winners: LeaderboardEntryView[];
+    readonly tugState?: TugLiveStateView;
+    readonly review: Array<{
+      readonly questionIndex: number;
+      readonly questionId: string;
+      readonly questionType: QuestionType;
+      readonly prompt: string;
+      readonly options: Array<{ optionId: string; label: string }>;
+      readonly selectedOptionId: string | null;
+      readonly answerDurationMs: number | null;
+      readonly isCorrect?: boolean;
+      readonly scoreDeltaMilli?: number;
+      readonly correctOptionId?: string;
+      readonly acceptedAnswers?: string[];
+      readonly explanation?: string;
+    }>;
+  }> {
+    const parsed = ParticipantMyResultsRequestSchema.safeParse(rawBody);
+    if (!parsed.success) {
+      throw new GameRoomError('INVALID_SESSION', 'sessionToken or reconnectToken is required', 401);
+    }
+
+    const state = this.getMatchStateOrThrow();
+    const nowMs = Date.now();
+    const authRes = await this.authenticateSessionToken({
+      sessionToken: parsed.data.sessionToken,
+      reconnectToken: parsed.data.reconnectToken,
+      nowMs,
+    });
+    if (!authRes.session) {
+      throw new GameRoomError(
+        authRes.expired ? 'SESSION_EXPIRED' : 'INVALID_SESSION',
+        authRes.expired ? 'Session or reconnect token has expired' : 'Unknown or revoked session token',
+        401,
+      );
+    }
+    if (authRes.session.role !== 'PLAYER') {
+      throw new GameRoomError('FORBIDDEN', 'Participant results are scoped to PLAYER sessions', 403);
+    }
+
+    const participantId = authRes.session.principal_id;
+    const pRows = this.sql
+      .exec<ParticipantRow>('SELECT * FROM participants WHERE participant_id = ?', participantId)
+      .toArray();
+    if (pRows.length === 0) {
+      throw new GameRoomError('NOT_FOUND', 'Participant record not found', 404);
+    }
+    const pRow = pRows[0];
+
+    const revealed = this.canRevealScoresToPlayer(state);
+    const answersRevealed = this.canRevealAnswersToPlayer(state);
+    const fullLeaderboard = this.buildLeaderboard(true);
+    const myRankEntry = fullLeaderboard.find((e) => e.participantId === participantId) ?? null;
+
+    const myResult = {
+      ...toPublicParticipant(pRow, myRankEntry?.connected ?? false, revealed),
+      rank: revealed ? (myRankEntry?.rank ?? null) : null,
+      totalParticipants: fullLeaderboard.length,
+    };
+
+    const winners = !revealed
+      ? []
+      : state.result_reveal_policy === 'WINNERS_ONLY'
+        ? fullLeaderboard.filter((e) => e.rank <= 3)
+        : fullLeaderboard.slice(0, MAX_PLAYER_LEADERBOARD_ENTRIES);
+
+    const tugState =
+      state.game_type === 'TUG_OF_WAR' && revealed ? this.buildTugLiveState(state) : undefined;
+
+    const questions = this.sql
+      .exec<QuestionRow>('SELECT * FROM match_questions ORDER BY question_index ASC')
+      .toArray();
+    const answers = this.sql
+      .exec<AcceptedAnswerRow>(
+        'SELECT * FROM accepted_answers WHERE participant_id = ?',
+        participantId,
+      )
+      .toArray();
+    const answerByQId = new Map(answers.map((a) => [a.question_id, a]));
+
+    // For Tug of War UNIQUE_PER_PLAYER, only include the questions allocated to this participant.
+    const allocatedOrder =
+      state.game_type === 'TUG_OF_WAR' && pRow.question_order_json
+        ? new Set(JSON.parse(pRow.question_order_json) as string[])
+        : null;
+
+    const reviewQuestions = allocatedOrder
+      ? questions.filter((q) => allocatedOrder.has(q.question_id))
+      : questions;
+
+    const review = revealed
+      ? reviewQuestions.map((q) => {
+          const ans = answerByQId.get(q.question_id);
+          const qType: QuestionType = q.question_type ?? 'MULTIPLE_CHOICE';
+          const acceptedList =
+            qType === 'EXACT_MATCH'
+              ? q.accepted_answers_json
+                ? (JSON.parse(q.accepted_answers_json) as string[])
+                : [q.correct_option_id]
+              : undefined;
+          return {
+            questionIndex: q.question_index,
+            questionId: q.question_id,
+            questionType: qType,
+            prompt: q.prompt,
+            options: JSON.parse(q.options_json) as Array<{ optionId: string; label: string }>,
+            selectedOptionId: ans ? ans.selected_option_id : null,
+            answerDurationMs: ans ? ans.answer_duration_ms : null,
+            ...(answersRevealed
+              ? {
+                  isCorrect: ans ? ans.is_correct === 1 : false,
+                  scoreDeltaMilli: ans ? ans.score_delta_milli : 0,
+                  correctOptionId: q.correct_option_id,
+                  ...(acceptedList ? { acceptedAnswers: acceptedList } : {}),
+                  explanation: q.explanation,
+                }
+              : {}),
+          };
+        })
+      : [];
+
+    return {
+      matchId: state.match_id,
+      title: state.title,
+      gameType: state.game_type,
+      mode: state.mode,
+      status: state.status,
+      resultRevealPolicy: state.result_reveal_policy,
+      resultsPublished: state.results_published === 1,
+      revealed,
+      answersRevealed,
+      myResult,
+      winners,
+      ...(tugState ? { tugState } : {}),
+      review,
+    };
   }
 
   /**

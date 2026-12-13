@@ -7,6 +7,7 @@ import type {
   MatchQuestionInput,
   MatchStatus,
   ResultRevealPolicy,
+  ScoringProfile,
 } from '../contracts/api';
 import { CreateMatchRequestSchema } from '../contracts/api';
 
@@ -81,6 +82,21 @@ export function formatRevealPolicy(policy: ResultRevealPolicy): string {
       return 'Auto-reveal when match ends';
     case 'AFTER_ADMIN_PUBLISH':
       return 'Hidden until admin publishes';
+    case 'WINNERS_ONLY':
+      return 'Winners-only public + individual lookup';
+  }
+}
+
+export function formatScoringProfile(profile: ScoringProfile): string {
+  switch (profile) {
+    case 'OFFICIAL_PDF':
+      return 'Official PDF Scoring (500 + speed bonus)';
+    case 'ACCURACY_ONLY':
+      return 'Accuracy Only (base points, no speed/penalty)';
+    case 'ACCURACY_PLUS_SPEED':
+      return 'Accuracy + Speed (base points + remaining sec)';
+    case 'ACCURACY_NEGATIVE':
+      return 'Accuracy + Negative Marking';
   }
 }
 
@@ -151,6 +167,8 @@ export function getAvailableHostCommands(
   }
 }
 
+export type TugQuestionDistributionMode = 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+
 export interface BuildMatchConfigInput {
   readonly requestId: string;
   readonly title: string;
@@ -159,8 +177,10 @@ export interface BuildMatchConfigInput {
   readonly resultRevealPolicy: ResultRevealPolicy;
   readonly officialTimeLimitSec: 60 | 120;
   readonly maxParticipants: number;
+  readonly questionDistributionMode?: TugQuestionDistributionMode;
   readonly questions: readonly MatchQuestionInput[];
   readonly customOptions?: {
+    readonly scoringProfile?: ScoringProfile;
     readonly negativeMarkingPoints?: number;
     readonly allowAnswerChange?: boolean;
     readonly allowCustomNavigation?: boolean;
@@ -173,24 +193,43 @@ export interface BuildMatchConfigInput {
  * and official Buildathon Competition Mode rules.
  */
 export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMatchRequest {
-  const normalizedQuestions = input.questions.map((q, index) => ({
-    ...q,
-    orderIndex: index,
-    prompt: q.prompt.trim(),
-    explanation: q.explanation.trim(),
-    options: q.options.map((opt) => ({
-      optionId: opt.optionId.trim(),
-      label: opt.label.trim(),
-    })),
-    timeLimitSec:
-      input.mode === 'COMPETITION' && input.gameType === 'LIVE_QUIZ'
-        ? input.officialTimeLimitSec
-        : q.timeLimitSec,
-    basePoints:
-      input.mode === 'COMPETITION' && input.gameType === 'LIVE_QUIZ'
-        ? 500
-        : Math.max(input.gameType === 'TUG_OF_WAR' ? 1 : 0, q.basePoints),
-  }));
+  const normalizedQuestions = input.questions.map((q, index) => {
+    const qType = q.questionType ?? 'MULTIPLE_CHOICE';
+    return {
+      ...q,
+      orderIndex: index,
+      questionType: qType,
+      ...(q.topic?.trim() ? { topic: q.topic.trim() } : {}),
+      prompt: q.prompt.trim(),
+      explanation: q.explanation.trim(),
+      options:
+        qType === 'EXACT_MATCH'
+          ? []
+          : q.options.map((opt) => ({
+              optionId: opt.optionId.trim(),
+              label: opt.label.trim(),
+            })),
+      ...(qType === 'EXACT_MATCH'
+        ? {
+            acceptedAnswers: (
+              q.acceptedAnswers && q.acceptedAnswers.length > 0
+                ? q.acceptedAnswers
+                : [q.correctOptionId]
+            ).map((a) => a.trim()),
+          }
+        : {}),
+      timeLimitSec:
+        input.mode === 'COMPETITION' && input.gameType === 'LIVE_QUIZ'
+          ? input.officialTimeLimitSec
+          : q.timeLimitSec,
+      basePoints:
+        input.mode === 'COMPETITION' && input.gameType === 'LIVE_QUIZ'
+          ? 500
+          : input.mode === 'COMPETITION' && input.gameType === 'TUG_OF_WAR'
+            ? 1
+            : Math.max(input.gameType === 'TUG_OF_WAR' ? 1 : 0, q.basePoints),
+    };
+  });
 
   if (input.mode === 'COMPETITION') {
     const cappedMax =
@@ -213,12 +252,25 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
             }
           : {
               maxParticipants: cappedMax,
+              questionDistributionMode: 'SHARED_SET',
             },
     });
   }
 
   if (input.gameType === 'TUG_OF_WAR') {
     const cappedTugMax = Math.min(10, Math.max(2, input.maxParticipants));
+    const distributionMode = input.questionDistributionMode ?? 'SHARED_SET';
+    const tugScoringProfile = input.customOptions?.scoringProfile;
+    const tugNegMilli =
+      tugScoringProfile === 'ACCURACY_NEGATIVE'
+        ? Math.max(
+            0,
+            Math.min(
+              1_000_000,
+              Math.round((input.customOptions?.negativeMarkingPoints ?? 0) * 1000),
+            ),
+          )
+        : 0;
     return CreateMatchRequestSchema.parse({
       requestId: input.requestId,
       title: input.title.trim(),
@@ -228,6 +280,15 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
       questions: normalizedQuestions,
       config: {
         maxParticipants: cappedTugMax,
+        questionDistributionMode: distributionMode,
+        ...(tugScoringProfile
+          ? {
+              customConfig: {
+                scoringProfile: tugScoringProfile,
+                negativeMarkingMilli: tugNegMilli,
+              },
+            }
+          : {}),
       },
     });
   }
@@ -236,6 +297,9 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
     0,
     Math.min(1_000_000, Math.round((input.customOptions?.negativeMarkingPoints ?? 0) * 1000)),
   );
+  const resolvedProfile: ScoringProfile =
+    input.customOptions?.scoringProfile ??
+    (negMilli > 0 ? 'ACCURACY_NEGATIVE' : 'ACCURACY_ONLY');
   const wholeQuizTimerSec =
     input.customOptions?.wholeQuizTimerSec && input.customOptions.wholeQuizTimerSec >= 10
       ? Math.round(input.customOptions.wholeQuizTimerSec)
@@ -251,7 +315,8 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
     config: {
       maxParticipants: Math.max(1, Math.min(2000, input.maxParticipants)),
       customConfig: {
-        negativeMarkingMilli: negMilli,
+        scoringProfile: resolvedProfile,
+        negativeMarkingMilli: resolvedProfile === 'ACCURACY_NEGATIVE' ? negMilli : 0,
         allowAnswerChange: Boolean(input.customOptions?.allowAnswerChange),
         allowCustomNavigation: Boolean(input.customOptions?.allowCustomNavigation),
         ...(wholeQuizTimerSec !== undefined ? { wholeQuizTimerSec } : {}),

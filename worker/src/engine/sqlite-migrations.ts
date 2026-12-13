@@ -87,7 +87,7 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
           status IN ('CREATED', 'LOBBY', 'IN_PROGRESS', 'PAUSED', 'INTERRUPTED', 'COMPLETED', 'CANCELLED')
         ),
         result_reveal_policy TEXT NOT NULL CHECK (
-          result_reveal_policy IN ('IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH')
+          result_reveal_policy IN ('IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH', 'WINNERS_ONLY')
         ),
         results_published INTEGER NOT NULL DEFAULT 0 CHECK (results_published IN (0, 1)),
         results_published_at_ms INTEGER,
@@ -237,6 +237,84 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
       `ALTER TABLE participants ADD COLUMN current_step_index INTEGER NOT NULL DEFAULT 0;`,
       `ALTER TABLE participants ADD COLUMN current_question_started_at_ms INTEGER;`,
       `ALTER TABLE participants ADD COLUMN disconnected_at_ms INTEGER;`,
+    ],
+  },
+  {
+    version: 5,
+    description: 'Add question_type, accepted_answers_json, and topic to match_questions',
+    statements: [
+      `ALTER TABLE match_questions ADD COLUMN question_type TEXT NOT NULL DEFAULT 'MULTIPLE_CHOICE';`,
+      `ALTER TABLE match_questions ADD COLUMN accepted_answers_json TEXT;`,
+      `ALTER TABLE match_questions ADD COLUMN topic TEXT;`,
+    ],
+  },
+  {
+    version: 6,
+    description: 'Relax match_state result_reveal_policy check constraint to include WINNERS_ONLY',
+    statements: [
+      `CREATE TABLE match_state_v6 (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        match_id TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        game_type TEXT NOT NULL CHECK (game_type IN ('LIVE_QUIZ', 'TUG_OF_WAR')),
+        mode TEXT NOT NULL CHECK (mode IN ('COMPETITION', 'CUSTOM')),
+        status TEXT NOT NULL CHECK (
+          status IN ('CREATED', 'LOBBY', 'IN_PROGRESS', 'PAUSED', 'INTERRUPTED', 'COMPLETED', 'CANCELLED')
+        ),
+        result_reveal_policy TEXT NOT NULL CHECK (
+          result_reveal_policy IN ('IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH', 'WINNERS_ONLY')
+        ),
+        results_published INTEGER NOT NULL DEFAULT 0 CHECK (results_published IN (0, 1)),
+        results_published_at_ms INTEGER,
+        published_version INTEGER NOT NULL DEFAULT 0,
+        created_by_admin_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        started_at_ms INTEGER,
+        completed_at_ms INTEGER,
+        paused_at_ms INTEGER,
+        interrupted_reason TEXT,
+        event_seq INTEGER NOT NULL DEFAULT 0,
+        current_question_index INTEGER NOT NULL DEFAULT -1,
+        config_json TEXT NOT NULL,
+        coordinator_sync_pending INTEGER NOT NULL DEFAULT 0,
+        leaderboard_dirty INTEGER NOT NULL DEFAULT 0,
+        match_deadline_at_ms INTEGER,
+        match_remaining_ms_on_pause INTEGER
+      );`,
+      `INSERT INTO match_state_v6 SELECT
+        id, match_id, title, game_type, mode, status, result_reveal_policy,
+        results_published, results_published_at_ms, published_version,
+        created_by_admin_id, created_at_ms, started_at_ms, completed_at_ms,
+        paused_at_ms, interrupted_reason, event_seq, current_question_index,
+        config_json, coordinator_sync_pending, leaderboard_dirty,
+        match_deadline_at_ms, match_remaining_ms_on_pause
+      FROM match_state;`,
+      `DROP TABLE match_state;`,
+      `ALTER TABLE match_state_v6 RENAME TO match_state;`,
+    ],
+  },
+];
+
+/**
+ * Versioned SQLite migrations for the singleton QuestionBank Durable Object.
+ */
+export const QUESTION_BANK_MIGRATIONS: readonly SqlMigration[] = [
+  {
+    version: 1,
+    description: 'Initial QuestionBank SQLite packs table',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS question_packs (
+        pack_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        questions_json TEXT NOT NULL,
+        question_count INTEGER NOT NULL,
+        created_by_admin_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_question_packs_updated
+        ON question_packs (updated_at_ms DESC);`,
     ],
   },
 ];

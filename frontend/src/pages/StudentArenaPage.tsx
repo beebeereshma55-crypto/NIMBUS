@@ -24,6 +24,7 @@ import type {
   GameType,
   JoinMatchResponse,
   MatchStatus,
+  ParticipantMyResultsResponse,
   PublicMatchStatusResponse,
   ResultRevealPolicy,
 } from '../contracts/api';
@@ -136,6 +137,7 @@ export function StudentArenaPage() {
   const [roundDurationSec, setRoundDurationSec] = useState<number>(60);
   const [isDeadlineExpired, setIsDeadlineExpired] = useState(false);
   const [selectedOption, setSelectedOption] = useState('');
+  const [blankAnswerText, setBlankAnswerText] = useState('');
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [accepted, setAccepted] = useState<AcceptedAnswerState | null>(null);
   const [lastFeedback, setLastFeedback] = useState<{
@@ -144,10 +146,13 @@ export function StudentArenaPage() {
   } | null>(null);
   const [answerError, setAnswerError] = useState('');
 
-  // Scoreboard & Tug state
+  // Scoreboard, Tug & Post-Match Review state
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [tugState, setTugState] = useState<TugLiveState | null>(null);
   const [resultsPublished, setResultsPublished] = useState(false);
+  const [myDetailedResults, setMyDetailedResults] =
+    useState<ParticipantMyResultsResponse | null>(null);
+  const [loadingMyResults, setLoadingMyResults] = useState(false);
 
   // Form / UI feedback
   const [busy, setBusy] = useState(false);
@@ -286,9 +291,11 @@ export function StudentArenaPage() {
           answerDurationMs: snapshot.myAcceptedAnswerForActiveRound.answerDurationMs,
         });
         setSelectedOption(snapshot.myAcceptedAnswerForActiveRound.selectedOptionId);
+        setBlankAnswerText(snapshot.myAcceptedAnswerForActiveRound.selectedOptionId);
       } else {
         setAccepted(null);
         setSelectedOption('');
+        setBlankAnswerText('');
       }
     },
     [],
@@ -352,6 +359,7 @@ export function StudentArenaPage() {
         setDeadlineAtMs(msg.deadlineAtMs);
         setIsDeadlineExpired(false);
         setSelectedOption('');
+        setBlankAnswerText('');
         setSubmittingAnswer(false);
         setAccepted(null);
         setAnswerError('');
@@ -412,6 +420,7 @@ export function StudentArenaPage() {
             setDeadlineAtMs(msg.acceptedAtMs + upcoming.timeLimitSec * 1000);
             setIsDeadlineExpired(false);
             setSelectedOption('');
+            setBlankAnswerText('');
             setAccepted(null);
             setAnswerError('');
           }, 550);
@@ -539,9 +548,51 @@ export function StudentArenaPage() {
     ],
   );
 
-  // Keyboard shortcuts (1–8) for desktop accessibility during live questions
+  // Fetch individual score, rank & question-by-question review once match completes or results publish
+  const fetchMyDetailedResults = useCallback(async () => {
+    if (!joined) return;
+    const tokenPayload =
+      credential?.type === 'reconnect'
+        ? { reconnectToken: credential.token }
+        : credential?.type === 'session'
+          ? { sessionToken: credential.token }
+          : savedSession?.reconnectToken
+            ? { reconnectToken: savedSession.reconnectToken }
+            : { sessionToken: joined.sessionToken };
+    setLoadingMyResults(true);
+    try {
+      const res = await api.myMatchResults(joined.matchId, tokenPayload);
+      setMyDetailedResults(res);
+      if (res.tugState) setTugState(res.tugState);
+      if (res.myResult) {
+        const { rank: _rank, totalParticipants: _total, ...participantView } = res.myResult;
+        setMyParticipant(participantView);
+      }
+    } catch {
+      // Ignore transient errors; student can retry via button.
+    } finally {
+      setLoadingMyResults(false);
+    }
+  }, [api, credential, joined, savedSession]);
+
   useEffect(() => {
-    if (!question || matchStatus !== 'IN_PROGRESS' || submittingAnswer || isDeadlineExpired) return;
+    if (!joined) return;
+    if (matchStatus === 'COMPLETED' || resultsPublished || participantCompleted) {
+      void fetchMyDetailedResults();
+    }
+  }, [fetchMyDetailedResults, joined, matchStatus, participantCompleted, resultsPublished]);
+
+  // Keyboard shortcuts (1–8) for desktop accessibility during live MCQ questions
+  useEffect(() => {
+    if (
+      !question ||
+      (question.questionType ?? 'MULTIPLE_CHOICE') !== 'MULTIPLE_CHOICE' ||
+      matchStatus !== 'IN_PROGRESS' ||
+      submittingAnswer ||
+      isDeadlineExpired
+    ) {
+      return;
+    }
     if (accepted && !allowAnswerChangeActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
@@ -747,9 +798,12 @@ export function StudentArenaPage() {
     setFatalSessionBanner(null);
     setIsDeadlineExpired(false);
     setServerAllowAnswerChange(undefined);
+    setMyDetailedResults(null);
+    setBlankAnswerText('');
   }
 
   const myRank = leaderboard.find((e) => e.participantId === joined?.participantId);
+  const resolvedRankNumber = myDetailedResults?.myResult?.rank ?? myRank?.rank ?? null;
 
   return (
     <AppShell>
@@ -963,7 +1017,7 @@ export function StudentArenaPage() {
                   />
                   <StatTile
                     label="My rank"
-                    value={myRank ? `#${myRank.rank}` : '—'}
+                    value={resolvedRankNumber ? `#${resolvedRankNumber}` : '—'}
                   />
                   <StatTile
                     label="My score"
@@ -1029,52 +1083,103 @@ export function StudentArenaPage() {
                         {question.prompt}
                       </h2>
 
-                      <div className="mt-7 grid gap-3.5 sm:grid-cols-2">
-                        {question.options.map((opt, idx) => {
-                          const isSelected = selectedOption === opt.optionId;
-                          const isLockedForOption = Boolean(accepted)
-                            ? !allowAnswerChangeActive || accepted?.selectedOptionId === opt.optionId
-                            : false;
-                          const tileTone =
-                            isSelected && accepted?.isCorrect === true
-                              ? 'answer-tile-correct text-emerald-50'
-                              : isSelected && accepted?.isCorrect === false
-                                ? 'answer-tile-wrong text-rose-50'
-                                : isSelected
-                                  ? 'answer-tile-selected text-cyan-50'
-                                  : 'text-slate-100';
-
-                          return (
-                            <button
-                              key={opt.optionId}
-                              type="button"
+                      <div className="mt-7">
+                        {(question.questionType ?? 'MULTIPLE_CHOICE') === 'EXACT_MATCH' ? (
+                          <form
+                            onSubmit={(e) => {
+                              e.preventDefault();
+                              const trimmed = blankAnswerText.trim();
+                              if (trimmed) submitAnswer(trimmed);
+                            }}
+                            className="space-y-4"
+                          >
+                            <div>
+                              <label
+                                htmlFor="exact-match-input"
+                                className="mb-2 block text-xs font-semibold text-cyan-200"
+                              >
+                                Exact-Match Blank Answer
+                              </label>
+                              <input
+                                id="exact-match-input"
+                                type="text"
+                                value={blankAnswerText}
+                                maxLength={256}
+                                disabled={
+                                  (Boolean(accepted) && !allowAnswerChangeActive) ||
+                                  submittingAnswer ||
+                                  isDeadlineExpired ||
+                                  realtime.status !== 'connected'
+                                }
+                                onChange={(e) => setBlankAnswerText(e.target.value)}
+                                placeholder="Type your answer…"
+                                className="w-full rounded-2xl border border-slate-700/80 bg-[#080d1d] px-4 py-3.5 text-base font-medium text-white placeholder:text-slate-500 outline-none focus:border-cyan-400 disabled:opacity-65"
+                              />
+                            </div>
+                            <Button
+                              type="submit"
+                              size="lg"
                               disabled={
-                                isLockedForOption ||
+                                !blankAnswerText.trim() ||
+                                (Boolean(accepted) && !allowAnswerChangeActive) ||
                                 submittingAnswer ||
                                 isDeadlineExpired ||
                                 realtime.status !== 'connected'
                               }
-                              onClick={() => submitAnswer(opt.optionId)}
-                              className={[
-                                'answer-tile flex min-h-16 items-center gap-4 px-4 py-4 text-left text-sm font-semibold sm:text-base',
-                                'disabled:cursor-not-allowed disabled:opacity-65',
-                                tileTone,
-                              ].join(' ')}
+                              loading={submittingAnswer}
                             >
-                              <span
-                                className={[
-                                  'grid h-9 w-9 shrink-0 place-items-center rounded-xl font-mono text-sm font-bold',
-                                  isSelected
-                                    ? 'bg-cyan-400 text-slate-950'
-                                    : 'bg-slate-800/90 text-slate-300',
-                                ].join(' ')}
-                              >
-                                {String.fromCharCode(65 + idx)}
-                              </span>
-                              <span className="leading-snug">{opt.label}</span>
-                            </button>
-                          );
-                        })}
+                              {accepted && allowAnswerChangeActive ? 'Update Answer' : 'Submit Answer'}
+                            </Button>
+                          </form>
+                        ) : (
+                          <div className="grid gap-3.5 sm:grid-cols-2">
+                            {question.options.map((opt, idx) => {
+                              const isSelected = selectedOption === opt.optionId;
+                              const isLockedForOption = Boolean(accepted)
+                                ? !allowAnswerChangeActive || accepted?.selectedOptionId === opt.optionId
+                                : false;
+                              const tileTone =
+                                isSelected && accepted?.isCorrect === true
+                                  ? 'answer-tile-correct text-emerald-50'
+                                  : isSelected && accepted?.isCorrect === false
+                                    ? 'answer-tile-wrong text-rose-50'
+                                    : isSelected
+                                      ? 'answer-tile-selected text-cyan-50'
+                                      : 'text-slate-100';
+
+                              return (
+                                <button
+                                  key={opt.optionId}
+                                  type="button"
+                                  disabled={
+                                    isLockedForOption ||
+                                    submittingAnswer ||
+                                    isDeadlineExpired ||
+                                    realtime.status !== 'connected'
+                                  }
+                                  onClick={() => submitAnswer(opt.optionId)}
+                                  className={[
+                                    'answer-tile flex min-h-16 items-center gap-4 px-4 py-4 text-left text-sm font-semibold sm:text-base',
+                                    'disabled:cursor-not-allowed disabled:opacity-65',
+                                    tileTone,
+                                  ].join(' ')}
+                                >
+                                  <span
+                                    className={[
+                                      'grid h-9 w-9 shrink-0 place-items-center rounded-xl font-mono text-sm font-bold',
+                                      isSelected
+                                        ? 'bg-cyan-400 text-slate-950'
+                                        : 'bg-slate-800/90 text-slate-300',
+                                    ].join(' ')}
+                                  >
+                                    {String.fromCharCode(65 + idx)}
+                                  </span>
+                                  <span className="leading-snug">{opt.label}</span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        )}
                       </div>
 
                       {/* Submission / Acceptance Feedback */}
@@ -1108,7 +1213,9 @@ export function StudentArenaPage() {
                           </div>
                         ) : (
                           <p className="text-xs text-slate-400">
-                            Select one option (or press keys 1–{question.options.length}).{' '}
+                            {(question.questionType ?? 'MULTIPLE_CHOICE') === 'EXACT_MATCH'
+                              ? 'Type your exact answer above (case & extra spaces are ignored). '
+                              : `Select one option (or press keys 1–${question.options.length}). `}
                             {allowAnswerChangeActive
                               ? 'Custom Mode allows changing your selection until the server deadline closes.'
                               : 'Answers lock once acknowledged by the server.'}
@@ -1166,12 +1273,161 @@ export function StudentArenaPage() {
                   </section>
                 )}
 
+                {/* Individual Score & Question-by-Question Review */}
+                {(matchStatus === 'COMPLETED' || participantCompleted) && (
+                  <section className="surface-panel rounded-3xl p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div>
+                        <h3 className="font-display text-lg font-bold text-white">
+                          Your Individual Performance &amp; Review
+                        </h3>
+                        <p className="mt-0.5 text-xs text-slate-400">
+                          {myDetailedResults?.revealed
+                            ? `Policy: ${formatRevealPolicy(revealPolicy)}`
+                            : 'Waiting for results to become visible per competition policy.'}
+                        </p>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="secondary"
+                        loading={loadingMyResults}
+                        onClick={() => void fetchMyDetailedResults()}
+                      >
+                        Refresh My Results
+                      </Button>
+                    </div>
+
+                    {myDetailedResults?.revealed && myDetailedResults.myResult ? (
+                      <div className="mt-5 space-y-5">
+                        <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                          <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-3.5">
+                            <p className="text-[11px] text-slate-400">Final Rank</p>
+                            <p className="mt-1 font-mono text-xl font-bold text-amber-200 tabular-nums">
+                              #{myDetailedResults.myResult.rank ?? '—'} /{' '}
+                              {myDetailedResults.myResult.totalParticipants}
+                            </p>
+                          </div>
+                          <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-3.5">
+                            <p className="text-[11px] text-slate-400">Your Score</p>
+                            <p className="mt-1 font-mono text-xl font-bold text-cyan-200 tabular-nums">
+                              {formatScoreMilli(myDetailedResults.myResult.scoreMilli)} pts
+                            </p>
+                          </div>
+                          <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-3.5">
+                            <p className="text-[11px] text-slate-400">Accuracy</p>
+                            <p className="mt-1 font-mono text-sm font-bold text-emerald-300 tabular-nums">
+                              {myDetailedResults.myResult.correctCount ?? 0} correct ·{' '}
+                              {myDetailedResults.myResult.wrongCount ?? 0} wrong
+                            </p>
+                          </div>
+                          <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-3.5">
+                            <p className="text-[11px] text-slate-400">Total Answer Time</p>
+                            <p className="mt-1 font-mono text-lg font-bold text-white tabular-nums">
+                              {formatDurationMs(myDetailedResults.myResult.totalAnswerTimeMs)}
+                            </p>
+                          </div>
+                        </div>
+
+                        {myDetailedResults.review.length > 0 && (
+                          <div className="space-y-3">
+                            <p className="text-xs font-semibold text-slate-300">
+                              Question-by-Question Review
+                            </p>
+                            {myDetailedResults.review.map((item, idx) => {
+                              const submittedDisplay =
+                                item.questionType === 'MULTIPLE_CHOICE' && item.selectedOptionId
+                                  ? item.options.find((o) => o.optionId === item.selectedOptionId)
+                                      ?.label ?? item.selectedOptionId
+                                  : item.selectedOptionId;
+                              const correctDisplay =
+                                item.questionType === 'MULTIPLE_CHOICE' && item.correctOptionId
+                                  ? item.options.find((o) => o.optionId === item.correctOptionId)
+                                      ?.label ?? item.correctOptionId
+                                  : item.acceptedAnswers?.join(' | ') ?? item.correctOptionId;
+
+                              return (
+                                <div
+                                  key={item.questionId}
+                                  className="rounded-2xl border border-slate-800 bg-[#080d1d] p-4 text-xs"
+                                >
+                                  <div className="flex flex-wrap items-center justify-between gap-2">
+                                    <span className="font-mono font-bold text-cyan-200">
+                                      Q#{idx + 1}
+                                    </span>
+                                    {myDetailedResults.answersRevealed &&
+                                      item.isCorrect !== undefined && (
+                                        <span
+                                          className={
+                                            item.isCorrect
+                                              ? 'font-semibold text-emerald-300'
+                                              : 'font-semibold text-rose-300'
+                                          }
+                                        >
+                                          {item.isCorrect ? 'Correct' : 'Incorrect / Unanswered'}
+                                          {item.scoreDeltaMilli !== undefined
+                                            ? ` (${item.scoreDeltaMilli >= 0 ? '+' : ''}${formatScoreMilli(item.scoreDeltaMilli)} pts)`
+                                            : ''}
+                                        </span>
+                                      )}
+                                  </div>
+                                  <p className="mt-1.5 text-sm font-medium text-white">
+                                    {item.prompt}
+                                  </p>
+                                  <div className="mt-2 flex flex-wrap gap-x-5 gap-y-1 text-slate-300">
+                                    <span>
+                                      Your answer:{' '}
+                                      <strong className="text-white">
+                                        {submittedDisplay ?? 'Unanswered'}
+                                      </strong>
+                                    </span>
+                                    {myDetailedResults.answersRevealed && correctDisplay && (
+                                      <span>
+                                        Correct answer:{' '}
+                                        <strong className="text-emerald-300">
+                                          {correctDisplay}
+                                        </strong>
+                                      </span>
+                                    )}
+                                  </div>
+                                  {myDetailedResults.answersRevealed && item.explanation && (
+                                    <p className="mt-2 rounded-xl border border-slate-800/80 bg-slate-950/60 p-2.5 text-slate-300">
+                                      {item.explanation}
+                                    </p>
+                                  )}
+                                </div>
+                              );
+                            })}
+                          </div>
+                        )}
+                      </div>
+                    ) : (
+                      <p className="mt-3 text-xs text-slate-400">
+                        Detailed personal scores and answer review are held until permitted by{' '}
+                        <strong className="text-slate-200">
+                          {formatRevealPolicy(revealPolicy)}
+                        </strong>
+                        .
+                      </p>
+                    )}
+                  </section>
+                )}
+
                 {/* Live / Final Leaderboard */}
-                {leaderboard.length > 0 ? (
+                {(myDetailedResults?.winners?.length ?? 0) > 0 || leaderboard.length > 0 ? (
                   <LeaderboardTable
-                    entries={leaderboard}
+                    entries={
+                      leaderboard.length > 0
+                        ? leaderboard
+                        : [...(myDetailedResults?.winners ?? [])]
+                    }
                     myParticipantId={joined.participantId}
-                    title={matchStatus === 'COMPLETED' ? 'Final Standings' : 'Live Standings'}
+                    title={
+                      revealPolicy === 'WINNERS_ONLY'
+                        ? 'Official Winners Podium'
+                        : matchStatus === 'COMPLETED'
+                          ? 'Final Standings'
+                          : 'Live Standings'
+                    }
                   />
                 ) : null}
               </div>

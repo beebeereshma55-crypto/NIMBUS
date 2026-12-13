@@ -1,4 +1,10 @@
-import type { GameMode, GameType, ResultRevealPolicy } from '../archive/types';
+import type {
+  GameMode,
+  GameType,
+  QuestionType,
+  ResultRevealPolicy,
+  ScoringProfile,
+} from '../archive/types';
 
 export type MatchStatus =
   | 'CREATED'
@@ -30,9 +36,12 @@ export const ACTIVE_MATCH_STATUSES: ReadonlySet<MatchStatus> = new Set([
 export interface MatchQuestionInput {
   readonly questionId: string;
   readonly orderIndex: number;
+  readonly questionType?: QuestionType;
+  readonly topic?: string;
   readonly prompt: string;
   readonly options: readonly { readonly optionId: string; readonly label: string }[];
   readonly correctOptionId: string;
+  readonly acceptedAnswers?: readonly string[];
   readonly explanation: string;
   readonly timeLimitSec: number;
   readonly basePoints: number;
@@ -59,6 +68,7 @@ export interface CreateMatchPayload {
     readonly maxParticipants?: number;
     readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
     readonly customConfig?: {
+      readonly scoringProfile?: ScoringProfile;
       readonly negativeMarkingMilli?: number;
       readonly allowAnswerChange?: boolean;
       readonly allowCustomNavigation?: boolean;
@@ -93,6 +103,8 @@ export interface PublicParticipantView {
 export interface PublicQuestionView {
   readonly questionIndex: number;
   readonly questionId: string;
+  readonly questionType?: QuestionType;
+  readonly topic?: string;
   readonly prompt: string;
   options: { optionId: string; label: string }[];
   readonly timeLimitSec: number;

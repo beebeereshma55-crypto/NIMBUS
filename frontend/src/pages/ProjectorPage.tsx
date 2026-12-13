@@ -121,6 +121,13 @@ export function ProjectorPage() {
           }
         } else {
           setHostCredential(null);
+          try {
+            const results = await api.matchResults(matchId);
+            setLeaderboard([...results.leaderboard]);
+            setSelectedMatch((cur) => (cur ? { ...cur, engine: results.engine } : cur));
+          } catch {
+            // Keep basic details if results fetch fails.
+          }
         }
       } catch (err) {
         setError(err instanceof Error ? err.message : 'Unable to load match for projector.');
@@ -610,21 +617,32 @@ export function ProjectorPage() {
                           <h2 className="mt-4 font-display text-3xl font-extrabold leading-snug text-white sm:text-4xl">
                             {activeQuestion.prompt}
                           </h2>
-                          <div className="mt-8 grid gap-4 sm:grid-cols-2">
-                            {activeQuestion.options.map((opt) => (
-                              <div
-                                key={opt.optionId}
-                                className="flex items-center gap-4 rounded-2xl border border-slate-700/90 bg-[#0b132b]/90 p-5"
-                              >
-                                <span className="grid h-12 w-12 shrink-0 place-items-center rounded-xl border border-cyan-400/40 bg-cyan-500/15 font-mono text-lg font-black uppercase text-cyan-200">
-                                  {opt.optionId}
-                                </span>
-                                <span className="text-xl font-semibold text-white">
-                                  {opt.label}
-                                </span>
-                              </div>
-                            ))}
-                          </div>
+                          {(activeQuestion.questionType ?? 'MULTIPLE_CHOICE') === 'EXACT_MATCH' ? (
+                            <div className="mt-8 rounded-2xl border border-cyan-400/35 bg-cyan-500/10 p-6 text-center">
+                              <p className="font-display text-xl font-bold text-cyan-100">
+                                Exact-Match Blank Question
+                              </p>
+                              <p className="mt-2 text-sm text-slate-300">
+                                Participants type their answer directly on their device.
+                              </p>
+                            </div>
+                          ) : (
+                            <div className="mt-8 grid gap-4 sm:grid-cols-2">
+                              {activeQuestion.options.map((opt) => (
+                                <div
+                                  key={opt.optionId}
+                                  className="flex items-center gap-4 rounded-2xl border border-slate-700/90 bg-[#0b132b]/90 p-5"
+                                >
+                                  <span className="grid h-12 w-12 shrink-0 place-items-center rounded-xl border border-cyan-400/40 bg-cyan-500/15 font-mono text-lg font-black uppercase text-cyan-200">
+                                    {opt.optionId}
+                                  </span>
+                                  <span className="text-xl font-semibold text-white">
+                                    {opt.label}
+                                  </span>
+                                </div>
+                              ))}
+                            </div>
+                          )}
                         </>
                       ) : (
                         <div className="flex min-h-[320px] flex-col items-center justify-center text-center">

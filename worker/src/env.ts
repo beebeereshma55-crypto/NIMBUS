@@ -7,6 +7,7 @@ import type { WorkerAwsEnv } from './aws/env';
 export interface WorkerEnv extends WorkerAwsEnv {
   readonly GAME_COORDINATOR: DurableObjectNamespace;
   readonly GAME_ROOM: DurableObjectNamespace;
+  readonly QUESTION_BANK?: DurableObjectNamespace;
 
   /**
    * Secret key used to verify admin authentication tokens (`Authorization: Bearer <token>`).

@@ -18,9 +18,17 @@ class_name = "GameCoordinator"
 name = "GAME_ROOM"
 class_name = "GameRoom"
 
+[[durable_objects.bindings]]
+name = "QUESTION_BANK"
+class_name = "QuestionBank"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["QuestionBank"]
 
 # Non-secret local/dev defaults only.
 # Secrets (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ADMIN_AUTH_SECRET) must ONLY
@@ -44,9 +52,17 @@ class_name = "GameCoordinator"
 name = "GAME_ROOM"
 class_name = "GameRoom"
 
+[[env.staging.durable_objects.bindings]]
+name = "QUESTION_BANK"
+class_name = "QuestionBank"
+
 [[env.staging.migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[[env.staging.migrations]]
+tag = "v2"
+new_sqlite_classes = ["QuestionBank"]
 
 [env.staging.vars]
 NIMBUS_ENV = "staging"
@@ -67,9 +83,17 @@ class_name = "GameCoordinator"
 name = "GAME_ROOM"
 class_name = "GameRoom"
 
+[[env.production.durable_objects.bindings]]
+name = "QUESTION_BANK"
+class_name = "QuestionBank"
+
 [[env.production.migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[[env.production.migrations]]
+tag = "v2"
+new_sqlite_classes = ["QuestionBank"]
 
 [env.production.vars]
 NIMBUS_ENV = "production"

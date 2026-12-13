@@ -35,6 +35,9 @@ const CSV_HEADERS = [
   'timeLimitSec',
   'basePoints',
   'explanation',
+  'questionType',
+  'topic',
+  'acceptedAnswers',
 ] as const;
 
 function sanitizeId(raw: string, fallbackIndex: number): string {
@@ -113,18 +116,29 @@ function escapeCsvCell(value: string | number): string {
 export function serializeQuestionsToCsv(questions: readonly MatchQuestionInput[]): string {
   const lines = [CSV_HEADERS.join(',')];
   for (const q of questions) {
+    const qType = q.questionType ?? 'MULTIPLE_CHOICE';
     const optById = new Map(q.options.map((o) => [o.optionId.toLowerCase(), o.label]));
+    const accepted =
+      qType === 'EXACT_MATCH'
+        ? (q.acceptedAnswers && q.acceptedAnswers.length > 0
+            ? q.acceptedAnswers
+            : [q.correctOptionId]
+          ).join(' | ')
+        : '';
     const row = [
       q.questionId,
       q.prompt,
-      optById.get('a') ?? q.options[0]?.label ?? '',
-      optById.get('b') ?? q.options[1]?.label ?? '',
-      optById.get('c') ?? q.options[2]?.label ?? '',
-      optById.get('d') ?? q.options[3]?.label ?? '',
+      qType === 'EXACT_MATCH' ? '' : optById.get('a') ?? q.options[0]?.label ?? '',
+      qType === 'EXACT_MATCH' ? '' : optById.get('b') ?? q.options[1]?.label ?? '',
+      qType === 'EXACT_MATCH' ? '' : optById.get('c') ?? q.options[2]?.label ?? '',
+      qType === 'EXACT_MATCH' ? '' : optById.get('d') ?? q.options[3]?.label ?? '',
       q.correctOptionId,
       q.timeLimitSec,
       q.basePoints,
       q.explanation,
+      qType,
+      q.topic ?? '',
+      accepted,
     ];
     lines.push(row.map(escapeCsvCell).join(','));
   }
@@ -544,18 +558,29 @@ export function serializeQuestionsToXlsx(questions: readonly MatchQuestionInput[
   const rows: (string | number)[][] = [
     [...CSV_HEADERS],
     ...questions.map((q) => {
+      const qType = q.questionType ?? 'MULTIPLE_CHOICE';
       const optById = new Map(q.options.map((o) => [o.optionId.toLowerCase(), o.label]));
+      const accepted =
+        qType === 'EXACT_MATCH'
+          ? (q.acceptedAnswers && q.acceptedAnswers.length > 0
+              ? q.acceptedAnswers
+              : [q.correctOptionId]
+            ).join(' | ')
+          : '';
       return [
         q.questionId,
         q.prompt,
-        optById.get('a') ?? q.options[0]?.label ?? '',
-        optById.get('b') ?? q.options[1]?.label ?? '',
-        optById.get('c') ?? q.options[2]?.label ?? '',
-        optById.get('d') ?? q.options[3]?.label ?? '',
+        qType === 'EXACT_MATCH' ? '' : optById.get('a') ?? q.options[0]?.label ?? '',
+        qType === 'EXACT_MATCH' ? '' : optById.get('b') ?? q.options[1]?.label ?? '',
+        qType === 'EXACT_MATCH' ? '' : optById.get('c') ?? q.options[2]?.label ?? '',
+        qType === 'EXACT_MATCH' ? '' : optById.get('d') ?? q.options[3]?.label ?? '',
         q.correctOptionId,
         q.timeLimitSec,
         q.basePoints,
         q.explanation,
+        qType,
+        q.topic ?? '',
+        accepted,
       ];
     }),
   ];
@@ -617,25 +642,54 @@ function buildQuestionFromTabularRow(
     return '';
   };
 
+  const rawType = get('questiontype', 'type').toLowerCase().replace(/[\s-]+/g, '_');
+  const questionType =
+    rawType === 'exact_match' || rawType === 'exact' || rawType === 'blank' || rawType === 'fill_blank'
+      ? 'EXACT_MATCH'
+      : 'MULTIPLE_CHOICE';
+
   const options: { optionId: string; label: string }[] = [];
-  for (const key of OPTION_KEYS) {
-    const label = get(`option${key}`, `opt${key}`, key);
-    if (label) {
-      options.push({ optionId: key, label });
+  if (questionType === 'MULTIPLE_CHOICE') {
+    for (const key of OPTION_KEYS) {
+      const label = get(`option${key}`, `opt${key}`, key);
+      if (label) {
+        options.push({ optionId: key, label });
+      }
     }
   }
 
   const rawTime = get('timelimitsec', 'timelimit', 'timer', 'seconds');
   const rawPoints = get('basepoints', 'points', 'score');
-  const rawCorrect = get('correctoptionid', 'correct', 'answer', 'correctoption').toLowerCase();
+  const rawCorrectRaw = get('correctoptionid', 'correct', 'answer', 'correctoption');
+  const rawCorrect =
+    questionType === 'EXACT_MATCH' ? rawCorrectRaw.trim() : rawCorrectRaw.toLowerCase();
+  const rawAccepted = get('acceptedanswers', 'answers', 'aliases');
+  const acceptedAnswers =
+    questionType === 'EXACT_MATCH'
+      ? (rawAccepted
+          ? rawAccepted
+              .split(/[|;]/)
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : rawCorrect
+            ? [rawCorrect]
+            : [])
+      : undefined;
+  const rawTopic = get('topic', 'subject', 'category');
   const rawId = get('questionid', 'id');
 
   return {
     questionId: rawId ? sanitizeId(rawId, rowIndex) : sanitizeId('', rowIndex),
     orderIndex: rowIndex,
+    questionType,
+    ...(rawTopic ? { topic: rawTopic } : {}),
     prompt: get('prompt', 'question', 'text', 'title'),
     options,
-    correctOptionId: rawCorrect,
+    correctOptionId:
+      questionType === 'EXACT_MATCH'
+        ? rawCorrect || (acceptedAnswers?.[0] ?? '')
+        : rawCorrect,
+    ...(acceptedAnswers && acceptedAnswers.length > 0 ? { acceptedAnswers } : {}),
     explanation: get('explanation', 'notes', 'rationale'),
     timeLimitSec: rawTime ? Number(rawTime) : 60,
     basePoints: rawPoints ? Number(rawPoints) : 500,
@@ -685,7 +739,7 @@ function stageCandidates(
       for (const issue of parsed.error.issues) {
         errors.push(`${issue.path.join('.') || 'row'}: ${issue.message}`);
       }
-    } else {
+    } else if ((parsed.data.questionType ?? 'MULTIPLE_CHOICE') === 'MULTIPLE_CHOICE') {
       const optionIds = new Set(parsed.data.options.map((o) => o.optionId));
       if (optionIds.size !== parsed.data.options.length) {
         errors.push('options: Duplicate option IDs detected.');

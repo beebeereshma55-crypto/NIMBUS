@@ -4,7 +4,14 @@ export type ResultRevealPolicy =
   | 'IMMEDIATE'
   | 'SCORE_ONLY'
   | 'AFTER_MATCH_END'
-  | 'AFTER_ADMIN_PUBLISH';
+  | 'AFTER_ADMIN_PUBLISH'
+  | 'WINNERS_ONLY';
+export type QuestionType = 'MULTIPLE_CHOICE' | 'EXACT_MATCH';
+export type ScoringProfile =
+  | 'OFFICIAL_PDF'
+  | 'ACCURACY_ONLY'
+  | 'ACCURACY_PLUS_SPEED'
+  | 'ACCURACY_NEGATIVE';
 export type ArchiveStatus = 'IN_PROGRESS' | 'RETRY_PENDING' | 'COMPLETED';
 export type WinnerTeamId = 'A' | 'B' | 'TIE';
 export type TieBreakOutcome = 'HIGHER_SCORE' | 'LOWER_AGGREGATE_TIME' | 'EXACT_TIE';
@@ -70,9 +77,12 @@ export interface QuestionOptionItem {
 export interface QuestionSnapshotItem {
   readonly questionId: string;
   readonly orderIndex: number;
+  readonly questionType?: QuestionType;
+  readonly topic?: string;
   readonly prompt: string;
   readonly options: readonly QuestionOptionItem[];
   readonly correctOptionId: string;
+  readonly acceptedAnswers?: readonly string[];
   readonly explanation: string;
   readonly timeLimitSec: number;
   readonly basePoints: number;

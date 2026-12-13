@@ -1,10 +1,11 @@
 import { AdminAuthError, extractBearerToken, verifyAdminToken } from './auth/admin-auth';
 import { CoordinatorError, GameCoordinator } from './durable-objects/game-coordinator';
 import { GameRoom, GameRoomError } from './durable-objects/game-room';
+import { QuestionBank, QuestionBankError } from './durable-objects/question-bank';
 import type { WorkerEnv } from './env';
 import { SafeIdSchema } from './protocol/http-schemas';
 
-export { GameCoordinator, GameRoom };
+export { GameCoordinator, GameRoom, QuestionBank };
 
 const MAX_PUBLIC_HTTP_BODY_BYTES = 16 * 1024; // 16 KB for join/reconnect
 const MAX_ADMIN_HTTP_BODY_BYTES = 512 * 1024; // 512 KB for createMatch with up to 500 questions
@@ -107,7 +108,7 @@ function withCorsHeaders(response: Response, request: Request, env: WorkerEnv): 
   const headers = new Headers(response.headers);
   headers.set('Access-Control-Allow-Origin', allowedOrigin);
   headers.append('Vary', 'Origin');
-  headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   headers.set('Access-Control-Max-Age', '600');
   return new Response(response.body, {
@@ -164,11 +165,27 @@ function getRoomStub(env: WorkerEnv, matchId: string): DurableObjectStub<GameRoo
   return ns.getByName(matchId);
 }
 
+function getQuestionBankStub(env: WorkerEnv): DurableObjectStub<QuestionBank> {
+  if (!env.QUESTION_BANK) {
+    throw new QuestionBankError(
+      'QUESTION_BANK_NOT_CONFIGURED',
+      'QUESTION_BANK Durable Object binding is not configured',
+      503,
+    );
+  }
+  const ns = env.QUESTION_BANK as unknown as DurableObjectNamespace<QuestionBank>;
+  return ns.getByName('global');
+}
+
 function mapError(err: unknown): Response {
   if (err instanceof AdminAuthError) {
     return errorResponse(err.code, err.message, err.statusCode);
   }
-  if (err instanceof CoordinatorError || err instanceof GameRoomError) {
+  if (
+    err instanceof CoordinatorError ||
+    err instanceof GameRoomError ||
+    err instanceof QuestionBankError
+  ) {
     const cleanMsg = err.message.replace(/^\[[A-Z0-9_]+:\d{3}\]\s*/, '');
     return errorResponse(err.code, cleanMsg, err.statusCode);
   }
@@ -221,6 +238,49 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
         return jsonResponse({ matches });
       }
 
+      // Question Bank routes (Admin only): /api/question-packs and /api/question-packs/:packId
+      if (path === '/api/question-packs') {
+        const adminId = await requireAdmin(request, env);
+        const bank = getQuestionBankStub(env);
+        if (request.method === 'GET') {
+          const packs = await bank.listPacks();
+          return jsonResponse({ packs });
+        }
+        if (request.method === 'POST') {
+          const body = await parseBoundedJsonBody(request, MAX_ADMIN_HTTP_BODY_BYTES);
+          const pack = await bank.upsertPack({ adminId, payload: body });
+          return jsonResponse({ pack }, 201);
+        }
+      }
+
+      const packRoute = /^\/api\/question-packs\/([^/]+)$/.exec(path);
+      if (packRoute) {
+        const packId = packRoute[1];
+        if (!SafeIdSchema.safeParse(packId).success) {
+          return errorResponse('INVALID_IDENTIFIER', 'Invalid packId format', 400);
+        }
+        const adminId = await requireAdmin(request, env);
+        const bank = getQuestionBankStub(env);
+        if (request.method === 'GET') {
+          const pack = await bank.getPack(packId);
+          if (!pack) {
+            return errorResponse('NOT_FOUND', 'Question pack not found', 404);
+          }
+          return jsonResponse({ pack });
+        }
+        if (request.method === 'PUT') {
+          const body = await parseBoundedJsonBody(request, MAX_ADMIN_HTTP_BODY_BYTES);
+          const packObj =
+            body && typeof body === 'object' ? { ...(body as Record<string, unknown>), packId } : body;
+          const pack = await bank.upsertPack({ adminId, payload: packObj });
+          return jsonResponse({ pack });
+        }
+        if (request.method === 'DELETE') {
+          const deleted = await bank.deletePack(packId);
+          return jsonResponse(deleted);
+        }
+      }
+
       // Match-scoped routes: /api/matches/:matchId/...
       const matchRoute = /^\/api\/matches\/([^/]+)(?:\/(.+))?$/.exec(path);
       if (matchRoute) {
@@ -262,6 +322,9 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
             mode: snapshot.mode,
             status: snapshot.status,
             questionCount: snapshot.questionCount,
+            ...(snapshot.questionDistributionMode
+              ? { questionDistributionMode: snapshot.questionDistributionMode }
+              : {}),
             resultsPublished: snapshot.resultsPublished,
             resultRevealPolicy: snapshot.resultRevealPolicy,
             allowAnswerChange: snapshot.allowAnswerChange ?? false,
@@ -351,6 +414,55 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
           }
           const outbox = await getRoomStub(env, matchId).getArchiveOutboxStatus();
           return jsonResponse({ outbox });
+        }
+
+        // Admin manual archive retry: POST /api/matches/:matchId/archive-retry
+        if (request.method === 'POST' && subPath === 'archive-retry') {
+          await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const room = getRoomStub(env, matchId);
+          const flushResult = await room.flushArchiveOutbox();
+          const outbox = await room.getArchiveOutboxStatus();
+          return jsonResponse({ flushResult, outbox });
+        }
+
+        // Admin match results & standings: GET /api/matches/:matchId/results
+        if (request.method === 'GET' && subPath === 'results') {
+          await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const results = await getRoomStub(env, matchId).getAdminMatchResults();
+          return jsonResponse(results);
+        }
+
+        // Student authenticated personal results & question review: POST /api/matches/:matchId/my-results
+        if (request.method === 'POST' && subPath === 'my-results') {
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const bearer = extractBearerToken(request);
+          let body: Record<string, unknown> = {};
+          try {
+            const parsed = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+            if (parsed && typeof parsed === 'object') {
+              body = parsed as Record<string, unknown>;
+            }
+          } catch (err) {
+            if (!bearer) {
+              throw err;
+            }
+          }
+          const resultPayload = bearer && !body.sessionToken && !body.reconnectToken
+            ? { ...body, sessionToken: bearer }
+            : body;
+          const myResults = await getRoomStub(env, matchId).getParticipantResults(resultPayload);
+          return jsonResponse(myResults);
         }
       }
 

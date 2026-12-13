@@ -45,7 +45,7 @@ export const ClientPlayerAnswerSchema = z.object({
   ...BaseEnvelopeFields,
   type: z.literal('player.answer'),
   questionId: SafeIdSchema,
-  selectedOptionId: z.string().min(1).max(32),
+  selectedOptionId: z.string().trim().min(1).max(256),
   idempotencyKey: SafeIdSchema,
 });
 
@@ -66,7 +66,7 @@ export const ClientHostCommandSchema = z.object({
   recoveryAction: z.enum(['RESUME_ROUND', 'CLOSE_ROUND_AND_CONTINUE', 'END_MATCH']).optional(),
   reason: z.string().max(300).optional(),
   resultRevealPolicy: z
-    .enum(['IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH'])
+    .enum(['IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH', 'WINNERS_ONLY'])
     .optional(),
 });
 
@@ -102,6 +102,8 @@ export type PublicParticipant = z.infer<typeof PublicParticipantSchema>;
 export const PublicQuestionSchema = z.object({
   questionIndex: z.number().int().nonnegative(),
   questionId: SafeIdSchema,
+  questionType: z.enum(['MULTIPLE_CHOICE', 'EXACT_MATCH']).optional(),
+  topic: z.string().optional(),
   prompt: z.string(),
   options: z.array(
     z.object({

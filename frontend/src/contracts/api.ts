@@ -28,11 +28,23 @@ export const MatchStatusSchema = z.enum([
 ]);
 export type MatchStatus = z.infer<typeof MatchStatusSchema>;
 
+export const QuestionTypeSchema = z.enum(['MULTIPLE_CHOICE', 'EXACT_MATCH']);
+export type QuestionType = z.infer<typeof QuestionTypeSchema>;
+
+export const ScoringProfileSchema = z.enum([
+  'OFFICIAL_PDF',
+  'ACCURACY_ONLY',
+  'ACCURACY_PLUS_SPEED',
+  'ACCURACY_NEGATIVE',
+]);
+export type ScoringProfile = z.infer<typeof ScoringProfileSchema>;
+
 export const ResultRevealPolicySchema = z.enum([
   'IMMEDIATE',
   'SCORE_ONLY',
   'AFTER_MATCH_END',
   'AFTER_ADMIN_PUBLISH',
+  'WINNERS_ONLY',
 ]);
 export type ResultRevealPolicy = z.infer<typeof ResultRevealPolicySchema>;
 
@@ -51,24 +63,55 @@ export const HostCommandNameSchema = z.enum([
 ]);
 export type HostCommandName = z.infer<typeof HostCommandNameSchema>;
 
-export const MatchQuestionSchema = z.object({
-  questionId: SafeIdSchema,
-  orderIndex: z.number().int().min(0).max(10_000),
-  prompt: z.string().min(1).max(4_000),
-  options: z
-    .array(
-      z.object({
-        optionId: z.string().min(1).max(32),
-        label: z.string().min(1).max(1_000),
-      }),
-    )
-    .min(2)
-    .max(8),
-  correctOptionId: z.string().min(1).max(32),
-  explanation: z.string().max(4_000).default(''),
-  timeLimitSec: z.number().int().min(5).max(3600),
-  basePoints: z.number().int().min(0).max(100_000),
-});
+export const MatchQuestionSchema = z
+  .object({
+    questionId: SafeIdSchema,
+    orderIndex: z.number().int().min(0).max(10_000),
+    questionType: QuestionTypeSchema.optional(),
+    topic: z.string().trim().max(80).optional(),
+    prompt: z.string().min(1).max(4_000),
+    options: z
+      .array(
+        z.object({
+          optionId: z.string().min(1).max(32),
+          label: z.string().min(1).max(1_000),
+        }),
+      )
+      .max(8),
+    correctOptionId: z.string().trim().min(1).max(256),
+    acceptedAnswers: z.array(z.string().trim().min(1).max(256)).max(20).optional(),
+    explanation: z.string().max(4_000).default(''),
+    timeLimitSec: z.number().int().min(5).max(3600),
+    basePoints: z.number().int().min(0).max(100_000),
+  })
+  .superRefine((q, ctx) => {
+    const qType = q.questionType ?? 'MULTIPLE_CHOICE';
+    if (qType === 'MULTIPLE_CHOICE') {
+      if (q.options.length < 2) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['options'],
+          message: 'Multiple choice questions require 2–8 options',
+        });
+      }
+      if (!q.options.some((o) => o.optionId === q.correctOptionId)) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['correctOptionId'],
+          message: 'correctOptionId must match one of the options',
+        });
+      }
+    } else {
+      const hasAccepted = (q.acceptedAnswers ?? []).some((a) => a.trim().length > 0);
+      if (!hasAccepted && q.correctOptionId.trim().length === 0) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          path: ['acceptedAnswers'],
+          message: 'Exact-match questions require at least one accepted answer',
+        });
+      }
+    }
+  });
 export type MatchQuestionInput = z.infer<typeof MatchQuestionSchema>;
 
 export const CreateMatchRequestSchema = z.object({
@@ -94,6 +137,7 @@ export const CreateMatchRequestSchema = z.object({
       questionDistributionMode: z.enum(['SHARED_SET', 'UNIQUE_PER_PLAYER']).optional(),
       customConfig: z
         .object({
+          scoringProfile: ScoringProfileSchema.optional(),
           negativeMarkingMilli: z.number().int().min(0).max(1_000_000).optional(),
           allowAnswerChange: z.boolean().optional(),
           allowCustomNavigation: z.boolean().optional(),
@@ -294,5 +338,54 @@ export interface RevokeSessionRequest {
 
 export interface RevokeSessionResponse {
   readonly revokedCount: number;
+}
+
+export interface AdminMatchResultsResponse {
+  readonly engine: EngineSnapshotView;
+  readonly leaderboard: readonly import('./ws').LeaderboardEntry[];
+  readonly outbox: ArchiveOutboxRecord | null;
+  readonly questions: readonly {
+    readonly questionIndex: number;
+    readonly questionId: string;
+    readonly questionType: QuestionType;
+    readonly topic: string | null;
+    readonly prompt: string;
+    readonly timeLimitSec: number;
+    readonly basePoints: number;
+  }[];
+}
+
+export interface ParticipantReviewItem {
+  readonly questionIndex: number;
+  readonly questionId: string;
+  readonly questionType: QuestionType;
+  readonly prompt: string;
+  readonly options: readonly { readonly optionId: string; readonly label: string }[];
+  readonly selectedOptionId: string | null;
+  readonly answerDurationMs: number | null;
+  readonly isCorrect?: boolean;
+  readonly scoreDeltaMilli?: number;
+  readonly correctOptionId?: string;
+  readonly acceptedAnswers?: readonly string[];
+  readonly explanation?: string;
+}
+
+export interface ParticipantMyResultsResponse {
+  readonly matchId: string;
+  readonly title: string;
+  readonly gameType: GameType;
+  readonly mode: GameMode;
+  readonly status: MatchStatus;
+  readonly resultRevealPolicy: ResultRevealPolicy;
+  readonly resultsPublished: boolean;
+  readonly revealed: boolean;
+  readonly answersRevealed: boolean;
+  readonly myResult: (import('./ws').PublicParticipant & {
+    readonly rank: number | null;
+    readonly totalParticipants: number;
+  }) | null;
+  readonly winners: readonly import('./ws').LeaderboardEntry[];
+  readonly tugState?: TugLiveStateView;
+  readonly review: readonly ParticipantReviewItem[];
 }
 

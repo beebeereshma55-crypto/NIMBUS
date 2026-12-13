@@ -1,4 +1,10 @@
-import type { GameMode, GameType, ResultRevealPolicy } from '../archive/types';
+import type {
+  GameMode,
+  GameType,
+  QuestionType,
+  ResultRevealPolicy,
+  ScoringProfile,
+} from '../archive/types';
 import { computeRemainingMs } from './timing';
 import type { CreateMatchPayload, MatchQuestionInput } from './types';
 
@@ -8,6 +14,7 @@ export const OFFICIAL_LIVE_QUIZ_TIMERS_SEC = [60, 120] as const;
 export type OfficialLiveQuizTimerSec = (typeof OFFICIAL_LIVE_QUIZ_TIMERS_SEC)[number];
 
 export interface CustomQuizRulesConfig {
+  readonly scoringProfile: ScoringProfile;
   readonly negativeMarkingMilli: number;
   readonly allowAnswerChange: boolean;
   readonly allowCustomNavigation: boolean;
@@ -107,6 +114,7 @@ export function resolveLiveQuizMatchRules(
         officialTimeLimitSec: selectedTimer,
         maxParticipants: cfg?.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
         custom: {
+          scoringProfile: 'OFFICIAL_PDF',
           negativeMarkingMilli: 0,
           allowAnswerChange: false,
           allowCustomNavigation: false,
@@ -123,6 +131,7 @@ export function resolveLiveQuizMatchRules(
       officialTimeLimitSec: null,
       maxParticipants: cfg?.maxParticipants ?? 10,
       custom: {
+        scoringProfile: 'OFFICIAL_PDF',
         negativeMarkingMilli: 0,
         allowAnswerChange: false,
         allowCustomNavigation: false,
@@ -143,6 +152,9 @@ export function resolveLiveQuizMatchRules(
 
   const maxParticipants =
     cfg?.maxParticipants ?? customInput?.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS;
+  const negMilli = customInput?.negativeMarkingMilli ?? 0;
+  const resolvedProfile: ScoringProfile =
+    customInput?.scoringProfile ?? (negMilli > 0 ? 'ACCURACY_NEGATIVE' : 'ACCURACY_ONLY');
 
   return {
     gameType: payload.gameType,
@@ -150,7 +162,8 @@ export function resolveLiveQuizMatchRules(
     officialTimeLimitSec: null,
     maxParticipants,
     custom: {
-      negativeMarkingMilli: customInput?.negativeMarkingMilli ?? 0,
+      scoringProfile: resolvedProfile,
+      negativeMarkingMilli: resolvedProfile === 'ACCURACY_NEGATIVE' ? negMilli : 0,
       allowAnswerChange: customInput?.allowAnswerChange ?? false,
       allowCustomNavigation: customInput?.allowCustomNavigation ?? false,
       wholeQuizTimerSec: customInput?.wholeQuizTimerSec ?? null,
@@ -277,9 +290,22 @@ export function scoreCustomLiveQuizAnswer(params: {
   );
   const answerDurationMs = Math.max(0, Math.min(maxDurationMs, maxDurationMs - remainingMs));
 
-  const scoreDeltaMilli = params.isCorrect
-    ? params.basePoints * 1000
-    : -Math.max(0, params.custom.negativeMarkingMilli);
+  const profile: ScoringProfile =
+    params.custom.scoringProfile ??
+    (params.custom.negativeMarkingMilli > 0 ? 'ACCURACY_NEGATIVE' : 'ACCURACY_ONLY');
+
+  let scoreDeltaMilli = 0;
+  if (params.isCorrect) {
+    if (profile === 'OFFICIAL_PDF') {
+      scoreDeltaMilli = (OFFICIAL_LIVE_QUIZ_BASE_POINTS + remainingWholeSeconds) * 1000;
+    } else if (profile === 'ACCURACY_PLUS_SPEED') {
+      scoreDeltaMilli = (params.basePoints + remainingWholeSeconds) * 1000;
+    } else {
+      scoreDeltaMilli = params.basePoints * 1000;
+    }
+  } else if (profile === 'ACCURACY_NEGATIVE') {
+    scoreDeltaMilli = -Math.max(0, params.custom.negativeMarkingMilli);
+  }
 
   return {
     isCorrect: params.isCorrect,
@@ -330,7 +356,34 @@ export function isAnswerRevealVisibleForPolicy(params: {
   if (params.policy === 'AFTER_MATCH_END' && params.matchStatus === 'COMPLETED') {
     return true;
   }
-  return params.policy === 'AFTER_ADMIN_PUBLISH' && params.resultsPublished;
+  return (
+    (params.policy === 'AFTER_ADMIN_PUBLISH' || params.policy === 'WINNERS_ONLY') &&
+    params.resultsPublished
+  );
 }
 
-export type { MatchQuestionInput };
+/**
+ * Normalizes whitespace and capitalization consistently for exact-match blank answers.
+ */
+export function normalizeExactMatchAnswer(value: string): string {
+  return value.trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+/**
+ * Evaluates an exact-match answer against accepted answer variants after consistent
+ * whitespace and case normalization.
+ */
+export function evaluateExactMatchAnswer(params: {
+  readonly submittedText: string;
+  readonly acceptedAnswers: readonly string[];
+}): boolean {
+  const normalizedSubmitted = normalizeExactMatchAnswer(params.submittedText);
+  if (!normalizedSubmitted) {
+    return false;
+  }
+  return params.acceptedAnswers.some(
+    (candidate) => normalizeExactMatchAnswer(candidate) === normalizedSubmitted,
+  );
+}
+
+export type { MatchQuestionInput, QuestionType, ScoringProfile };

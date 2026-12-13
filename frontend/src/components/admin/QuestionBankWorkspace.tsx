@@ -3,6 +3,7 @@ import {
   ArrowDown,
   ArrowUp,
   CheckCircle2,
+  Cloud,
   Copy,
   Download,
   Eye,
@@ -22,7 +23,10 @@ import {
   MatchQuestionSchema,
   type LocalQuestionPack,
   type MatchQuestionInput,
+  type QuestionType,
 } from '../../contracts/api';
+import { getAdminToken } from '../../lib/admin-session';
+import { NimbusApiClient } from '../../lib/api-client';
 import {
   DRAFT_STORAGE_KEY,
   STARTER_QUESTIONS,
@@ -39,6 +43,7 @@ import { Button } from '../ui/Button';
 import { Input } from '../ui/Input';
 
 export interface QuestionBankWorkspaceProps {
+  readonly api?: NimbusApiClient | null;
   readonly onPacksChanged?: (packs: readonly LocalQuestionPack[]) => void;
   readonly onUsePackInMatch?: (pack: LocalQuestionPack) => void;
 }
@@ -53,6 +58,7 @@ function createBlankQuestion(orderIndex: number): MatchQuestionInput {
   return {
     questionId: `q_${makeId().slice(0, 10)}`,
     orderIndex,
+    questionType: 'MULTIPLE_CHOICE',
     prompt: '',
     options: [
       { optionId: 'a', label: '' },
@@ -65,6 +71,16 @@ function createBlankQuestion(orderIndex: number): MatchQuestionInput {
     timeLimitSec: 60,
     basePoints: 500,
   };
+}
+
+function isQuestionEntryValid(q: MatchQuestionInput): boolean {
+  const res = MatchQuestionSchema.safeParse(q);
+  if (!res.success) return false;
+  if ((q.questionType ?? 'MULTIPLE_CHOICE') === 'EXACT_MATCH') {
+    const accepted = q.acceptedAnswers && q.acceptedAnswers.length > 0 ? q.acceptedAnswers : [q.correctOptionId];
+    return accepted.some((a) => a.trim().length > 0);
+  }
+  return q.options.some((o) => o.optionId === q.correctOptionId);
 }
 
 function readDraft(): {
@@ -112,10 +128,18 @@ function slugify(value: string): string {
 }
 
 export function QuestionBankWorkspace({
+  api: providedApi,
   onPacksChanged,
   onUsePackInMatch,
 }: QuestionBankWorkspaceProps) {
+  const apiClient = useMemo(() => {
+    if (providedApi) return providedApi;
+    const token = getAdminToken();
+    return token ? new NimbusApiClient({ getAccessToken: () => getAdminToken() }) : null;
+  }, [providedApi]);
+
   const [packs, setPacks] = useState<LocalQuestionPack[]>(() => readStoredQuestionPacks());
+  const [cloudSynced, setCloudSynced] = useState(false);
   const initialDraft = useRef(readDraft()).current;
 
   const [activePackId, setActivePackId] = useState<string | null>(() => packs[0]?.packId ?? null);
@@ -133,7 +157,10 @@ export function QuestionBankWorkspace({
 
   const [subView, setSubView] = useState<'editor' | 'import' | 'preview'>('editor');
   const [packQuery, setPackQuery] = useState('');
+  const [packTopicFilter, setPackTopicFilter] = useState('ALL');
+  const [packCountFilter, setPackCountFilter] = useState<'ALL' | '1-5' | '6-15' | '16+'>('ALL');
   const [questionQuery, setQuestionQuery] = useState('');
+  const [questionTopicFilter, setQuestionTopicFilter] = useState('ALL');
   const [timeFilter, setTimeFilter] = useState<'ALL' | '60' | '120' | 'CUSTOM'>('ALL');
   const [previewIndex, setPreviewIndex] = useState(0);
   const [previewRevealAnswer, setPreviewRevealAnswer] = useState(true);
@@ -149,6 +176,40 @@ export function QuestionBankWorkspace({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
 
+  // Sync saved question packs with QuestionBank Durable Object when admin token is active
+  useEffect(() => {
+    if (!apiClient) {
+      setCloudSynced(false);
+      return;
+    }
+    let cancelled = false;
+    void apiClient
+      .listQuestionPacks()
+      .then((res) => {
+        if (cancelled) return;
+        setCloudSynced(true);
+        if (res.packs.length > 0) {
+          const byId = new Map<string, LocalQuestionPack>();
+          for (const p of res.packs) byId.set(p.packId, p);
+          for (const local of readStoredQuestionPacks()) {
+            if (!byId.has(local.packId)) byId.set(local.packId, local);
+          }
+          const merged = [...byId.values()].sort((a, b) =>
+            b.updatedAtIso.localeCompare(a.updatedAtIso),
+          );
+          setPacks(merged);
+          writeStoredQuestionPacks(merged);
+          onPacksChanged?.(merged);
+        }
+      })
+      .catch(() => {
+        if (!cancelled) setCloudSynced(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [apiClient, onPacksChanged]);
+
   useEffect(() => {
     try {
       window.localStorage.setItem(DRAFT_STORAGE_KEY, JSON.stringify({ title, topic, questions }));
@@ -162,26 +223,64 @@ export function QuestionBankWorkspace({
     [packs, activePackId],
   );
 
+  const packTopicCounts = useMemo(() => {
+    const counts = new Map<string, { packs: number; questions: number }>();
+    for (const p of packs) {
+      const key = p.topic.trim() || 'General';
+      const entry = counts.get(key) ?? { packs: 0, questions: 0 };
+      entry.packs += 1;
+      entry.questions += p.questions.length;
+      counts.set(key, entry);
+    }
+    return [...counts.entries()].sort((a, b) => b[1].questions - a[1].questions);
+  }, [packs]);
+
   const filteredPacks = useMemo(() => {
     const q = packQuery.trim().toLowerCase();
-    if (!q) return packs;
-    return packs.filter(
-      (p) => p.title.toLowerCase().includes(q) || p.topic.toLowerCase().includes(q),
-    );
-  }, [packs, packQuery]);
+    return packs.filter((p) => {
+      if (packTopicFilter !== 'ALL' && (p.topic.trim() || 'General') !== packTopicFilter) {
+        return false;
+      }
+      if (packCountFilter === '1-5' && p.questions.length > 5) return false;
+      if (packCountFilter === '6-15' && (p.questions.length < 6 || p.questions.length > 15)) {
+        return false;
+      }
+      if (packCountFilter === '16+' && p.questions.length < 16) return false;
+      if (!q) return true;
+      return p.title.toLowerCase().includes(q) || p.topic.toLowerCase().includes(q);
+    });
+  }, [packs, packQuery, packTopicFilter, packCountFilter]);
 
   const validQuestionCount = useMemo(
-    () =>
-      questions.filter((q) => {
-        const res = MatchQuestionSchema.safeParse(q);
-        if (!res.success) return false;
-        return q.options.some((o) => o.optionId === q.correctOptionId);
-      }).length,
+    () => questions.filter((q) => isQuestionEntryValid(q)).length,
     [questions],
   );
 
+  const activePackTopicCounts = useMemo(() => {
+    const counts = new Map<string, number>();
+    const fallbackTopic = topic.trim() || 'General';
+    for (const q of questions) {
+      const t = q.topic?.trim() || fallbackTopic;
+      counts.set(t, (counts.get(t) ?? 0) + 1);
+    }
+    return [...counts.entries()].sort((a, b) => b[1] - a[1]);
+  }, [questions, topic]);
+
+  const timerCounts = useMemo(() => {
+    let t60 = 0;
+    let t120 = 0;
+    let tCustom = 0;
+    for (const q of questions) {
+      if (q.timeLimitSec === 60) t60 += 1;
+      else if (q.timeLimitSec === 120) t120 += 1;
+      else tCustom += 1;
+    }
+    return { t60, t120, tCustom };
+  }, [questions]);
+
   const filteredQuestionEntries = useMemo(() => {
     const qLower = questionQuery.trim().toLowerCase();
+    const fallbackTopic = topic.trim() || 'General';
     return questions
       .map((item, originalIndex) => ({ item, originalIndex }))
       .filter(({ item }) => {
@@ -190,14 +289,19 @@ export function QuestionBankWorkspace({
         if (timeFilter === 'CUSTOM' && (item.timeLimitSec === 60 || item.timeLimitSec === 120)) {
           return false;
         }
+        const itemTopic = item.topic?.trim() || fallbackTopic;
+        if (questionTopicFilter !== 'ALL' && itemTopic !== questionTopicFilter) {
+          return false;
+        }
         if (!qLower) return true;
         return (
           item.prompt.toLowerCase().includes(qLower) ||
           item.questionId.toLowerCase().includes(qLower) ||
+          itemTopic.toLowerCase().includes(qLower) ||
           item.options.some((o) => o.label.toLowerCase().includes(qLower))
         );
       });
-  }, [questions, questionQuery, timeFilter]);
+  }, [questions, questionQuery, questionTopicFilter, timeFilter, topic]);
 
   function persistPacks(next: LocalQuestionPack[]): void {
     setPacks(next);
@@ -272,7 +376,10 @@ export function QuestionBankWorkspace({
         createNewPack();
       }
     }
-    setNotice('Deleted question pack from local browser library.');
+    if (apiClient) {
+      void apiClient.deleteQuestionPack(packId).catch(() => undefined);
+    }
+    setNotice('Deleted question pack from Question Bank.');
   }
 
   function updateQuestion(index: number, patch: Partial<MatchQuestionInput>): void {
@@ -369,17 +476,39 @@ export function QuestionBankWorkspace({
       errors.push('Pack title is required.');
     }
 
-    const normalized = questions.map((q, index) => ({
-      ...q,
-      orderIndex: index,
-      questionId: q.questionId.trim(),
-      prompt: q.prompt.trim(),
-      explanation: q.explanation.trim(),
-      options: q.options.map((o) => ({
-        optionId: o.optionId.trim(),
-        label: o.label.trim(),
-      })),
-    }));
+    const normalized = questions.map((q, index) => {
+      const qType: QuestionType = q.questionType ?? 'MULTIPLE_CHOICE';
+      const acceptedAnswers =
+        qType === 'EXACT_MATCH'
+          ? (q.acceptedAnswers && q.acceptedAnswers.length > 0
+              ? q.acceptedAnswers
+              : [q.correctOptionId]
+            )
+              .map((a) => a.trim())
+              .filter(Boolean)
+          : undefined;
+      return {
+        ...q,
+        orderIndex: index,
+        questionType: qType,
+        ...(q.topic?.trim() ? { topic: q.topic.trim() } : {}),
+        questionId: q.questionId.trim(),
+        prompt: q.prompt.trim(),
+        explanation: q.explanation.trim(),
+        options:
+          qType === 'EXACT_MATCH'
+            ? []
+            : q.options.map((o) => ({
+                optionId: o.optionId.trim(),
+                label: o.label.trim(),
+              })),
+        correctOptionId:
+          qType === 'EXACT_MATCH'
+            ? (acceptedAnswers?.[0] ?? q.correctOptionId.trim())
+            : q.correctOptionId.trim(),
+        ...(acceptedAnswers ? { acceptedAnswers } : {}),
+      };
+    });
 
     const seenIds = new Set<string>();
     normalized.forEach((q, idx) => {
@@ -393,11 +522,6 @@ export function QuestionBankWorkspace({
           errors.push(`Question ${idx + 1}: Duplicate questionId "${q.questionId}".`);
         }
         seenIds.add(q.questionId);
-        if (!q.options.some((o) => o.optionId === q.correctOptionId)) {
-          errors.push(
-            `Question ${idx + 1}: Correct option "${q.correctOptionId}" does not match any option.`,
-          );
-        }
       }
     });
 
@@ -419,7 +543,23 @@ export function QuestionBankWorkspace({
     persistPacks(next);
     setActivePackId(savedPack.packId);
     setQuestions(normalized);
-    setNotice(`Saved "${savedPack.title}" (${normalized.length} validated questions).`);
+    if (apiClient) {
+      void apiClient
+        .upsertQuestionPack(savedPack)
+        .then(() => {
+          setCloudSynced(true);
+          setNotice(
+            `Saved "${savedPack.title}" (${normalized.length} validated questions) to browser & Worker QuestionBank.`,
+          );
+        })
+        .catch(() => {
+          setNotice(
+            `Saved "${savedPack.title}" (${normalized.length} validated questions) locally.`,
+          );
+        });
+    } else {
+      setNotice(`Saved "${savedPack.title}" (${normalized.length} validated questions).`);
+    }
     return savedPack;
   }
 
@@ -566,8 +706,18 @@ export function QuestionBankWorkspace({
       <aside className="surface-panel flex flex-col rounded-3xl p-4 sm:p-5">
         <div className="flex items-center justify-between gap-2">
           <div>
-            <h2 className="font-display text-base font-bold text-white">Question Packs</h2>
-            <p className="text-xs text-slate-400 tabular-nums">{packs.length} saved locally</p>
+            <div className="flex items-center gap-1.5">
+              <h2 className="font-display text-base font-bold text-white">Question Packs</h2>
+              {cloudSynced && (
+                <span
+                  title="Synced with Worker QuestionBank Durable Object"
+                  className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-semibold text-emerald-300"
+                >
+                  <Cloud className="h-3 w-3" /> Synced
+                </span>
+              )}
+            </div>
+            <p className="text-xs text-slate-400 tabular-nums">{packs.length} saved</p>
           </div>
           <Button
             size="sm"
@@ -589,6 +739,35 @@ export function QuestionBankWorkspace({
             aria-label="Filter saved question packs"
             className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] py-2 pr-3 pl-9 text-xs text-slate-100 placeholder:text-slate-500 outline-none focus:border-cyan-400"
           />
+        </div>
+
+        <div className="mt-2.5 grid grid-cols-2 gap-2">
+          <select
+            aria-label="Filter packs by topic"
+            value={packTopicFilter}
+            onChange={(e) => setPackTopicFilter(e.target.value)}
+            className="rounded-xl border border-slate-700/80 bg-[#080d1d] px-2.5 py-1.5 text-[11px] text-slate-200 outline-none focus:border-cyan-400"
+          >
+            <option value="ALL">All topics</option>
+            {packTopicCounts.map(([t, info]) => (
+              <option key={t} value={t}>
+                {t} ({info.questions})
+              </option>
+            ))}
+          </select>
+          <select
+            aria-label="Filter packs by question count"
+            value={packCountFilter}
+            onChange={(e) =>
+              setPackCountFilter(e.target.value as 'ALL' | '1-5' | '6-15' | '16+')
+            }
+            className="rounded-xl border border-slate-700/80 bg-[#080d1d] px-2.5 py-1.5 text-[11px] text-slate-200 outline-none focus:border-cyan-400"
+          >
+            <option value="ALL">Any count</option>
+            <option value="1-5">1–5 Qs</option>
+            <option value="6-15">6–15 Qs</option>
+            <option value="16+">16+ Qs</option>
+          </select>
         </div>
 
         <div className="mt-3 max-h-[420px] space-y-2 overflow-y-auto pr-0.5">
@@ -781,56 +960,123 @@ export function QuestionBankWorkspace({
             </div>
 
             {/* Filter & Summary Bar */}
-            <div className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-[#080d1d] p-3.5">
-              <div className="flex flex-1 flex-wrap items-center gap-2.5">
-                <div className="relative min-w-[200px] flex-1">
-                  <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                  <input
-                    type="search"
-                    value={questionQuery}
-                    onChange={(e) => setQuestionQuery(e.target.value)}
-                    placeholder="Search prompts, options, or IDs…"
-                    aria-label="Search questions"
-                    className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 py-2 pr-3 pl-9 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
-                  />
+            <div className="space-y-3 rounded-2xl border border-slate-800/80 bg-[#080d1d] p-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-3">
+                <div className="flex flex-1 flex-wrap items-center gap-2.5">
+                  <div className="relative min-w-[200px] flex-1">
+                    <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
+                    <input
+                      type="search"
+                      value={questionQuery}
+                      onChange={(e) => setQuestionQuery(e.target.value)}
+                      placeholder="Search prompts, options, or IDs…"
+                      aria-label="Search questions"
+                      className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 py-2 pr-3 pl-9 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                    />
+                  </div>
+                  <select
+                    aria-label="Filter questions by topic"
+                    value={questionTopicFilter}
+                    onChange={(e) => setQuestionTopicFilter(e.target.value)}
+                    className="rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-slate-200 outline-none focus:border-cyan-400"
+                  >
+                    <option value="ALL">All topics ({questions.length})</option>
+                    {activePackTopicCounts.map(([t, cnt]) => (
+                      <option key={t} value={t}>
+                        {t} ({cnt})
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Filter by time limit"
+                    value={timeFilter}
+                    onChange={(e) => setTimeFilter(e.target.value as 'ALL' | '60' | '120' | 'CUSTOM')}
+                    className="rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-slate-200 outline-none focus:border-cyan-400"
+                  >
+                    <option value="ALL">All timers ({questions.length})</option>
+                    <option value="60">60s official ({timerCounts.t60})</option>
+                    <option value="120">120s official ({timerCounts.t120})</option>
+                    <option value="CUSTOM">Custom timers ({timerCounts.tCustom})</option>
+                  </select>
                 </div>
-                <select
-                  aria-label="Filter by time limit"
-                  value={timeFilter}
-                  onChange={(e) => setTimeFilter(e.target.value as 'ALL' | '60' | '120' | 'CUSTOM')}
-                  className="rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-slate-200 outline-none focus:border-cyan-400"
-                >
-                  <option value="ALL">All timers</option>
-                  <option value="60">60s official</option>
-                  <option value="120">120s official</option>
-                  <option value="CUSTOM">Custom timers</option>
-                </select>
+
+                <div className="flex items-center gap-3">
+                  <span className="text-xs text-slate-400 tabular-nums">
+                    {validQuestionCount}/{questions.length} valid
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="secondary"
+                    disabled={questions.length >= 500}
+                    onClick={() =>
+                      setQuestions((current) => [...current, createBlankQuestion(current.length)])
+                    }
+                    leftIcon={<Plus className="h-3.5 w-3.5" />}
+                  >
+                    Add Question
+                  </Button>
+                </div>
               </div>
 
-              <div className="flex items-center gap-3">
-                <span className="text-xs text-slate-400 tabular-nums">
-                  {validQuestionCount}/{questions.length} valid
-                </span>
-                <Button
-                  size="sm"
-                  variant="secondary"
-                  disabled={questions.length >= 500}
-                  onClick={() =>
-                    setQuestions((current) => [...current, createBlankQuestion(current.length)])
-                  }
-                  leftIcon={<Plus className="h-3.5 w-3.5" />}
+              {/* Topic-wise & Timer-wise question counts */}
+              <div className="flex flex-wrap items-center gap-2 border-t border-slate-800/70 pt-2.5 text-[11px] tabular-nums">
+                <span className="text-slate-500">Timers:</span>
+                <button
+                  type="button"
+                  onClick={() => setTimeFilter((f) => (f === '60' ? 'ALL' : '60'))}
+                  className={`rounded-lg border px-2 py-0.5 ${
+                    timeFilter === '60'
+                      ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
                 >
-                  Add Question
-                </Button>
+                  60s: {timerCounts.t60}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimeFilter((f) => (f === '120' ? 'ALL' : '120'))}
+                  className={`rounded-lg border px-2 py-0.5 ${
+                    timeFilter === '120'
+                      ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  120s: {timerCounts.t120}
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTimeFilter((f) => (f === 'CUSTOM' ? 'ALL' : 'CUSTOM'))}
+                  className={`rounded-lg border px-2 py-0.5 ${
+                    timeFilter === 'CUSTOM'
+                      ? 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200'
+                      : 'border-slate-800 text-slate-400 hover:text-slate-200'
+                  }`}
+                >
+                  Custom: {timerCounts.tCustom}
+                </button>
+                <span className="ml-2 text-slate-500">Topics:</span>
+                {activePackTopicCounts.map(([t, cnt]) => (
+                  <button
+                    key={t}
+                    type="button"
+                    onClick={() => setQuestionTopicFilter((f) => (f === t ? 'ALL' : t))}
+                    className={`rounded-lg border px-2 py-0.5 ${
+                      questionTopicFilter === t
+                        ? 'border-violet-400/50 bg-violet-500/15 text-violet-200'
+                        : 'border-slate-800 text-slate-400 hover:text-slate-200'
+                    }`}
+                  >
+                    {t}: {cnt}
+                  </button>
+                ))}
               </div>
             </div>
 
             {/* Question List */}
             <div className="space-y-4">
               {filteredQuestionEntries.map(({ item: q, originalIndex }) => {
-                const isQuestionValid =
-                  MatchQuestionSchema.safeParse(q).success &&
-                  q.options.some((o) => o.optionId === q.correctOptionId);
+                const isQuestionValid = isQuestionEntryValid(q);
+                const qType: QuestionType = q.questionType ?? 'MULTIPLE_CHOICE';
 
                 return (
                   <article
@@ -918,74 +1164,188 @@ export function QuestionBankWorkspace({
                       className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 p-3 text-sm text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
                     />
 
-                    {/* Options Grid */}
-                    <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
-                      {q.options.map((option, optIdx) => {
-                        const isCorrect = option.optionId === q.correctOptionId;
-                        return (
-                          <div key={option.optionId} className="space-y-1">
-                            <div className="flex items-center justify-between">
-                              <label className="text-[11px] font-semibold text-slate-300">
-                                Option {option.optionId.toUpperCase()}
-                                {isCorrect ? (
-                                  <span className="ml-1.5 text-emerald-300">· Correct</span>
-                                ) : null}
-                              </label>
-                              {q.options.length > 2 && (
-                                <button
-                                  type="button"
-                                  onClick={() => removeOption(originalIndex, optIdx)}
-                                  className="text-[10px] text-slate-500 hover:text-rose-300"
-                                >
-                                  Remove
-                                </button>
-                              )}
-                            </div>
-                            <input
-                              value={option.label}
-                              maxLength={1000}
-                              onChange={(e) => updateOption(originalIndex, optIdx, e.target.value)}
-                              placeholder={`Answer choice ${option.optionId.toUpperCase()}`}
-                              className={[
-                                'w-full rounded-xl border bg-slate-950/90 px-3 py-2 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400',
-                                isCorrect ? 'border-emerald-400/45' : 'border-slate-700/80',
-                              ].join(' ')}
-                            />
-                          </div>
-                        );
-                      })}
+                    <div className="mt-3 grid gap-3 sm:grid-cols-2">
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                          Question type
+                        </label>
+                        <select
+                          value={qType}
+                          onChange={(e) => {
+                            const nextType = e.target.value as QuestionType;
+                            if (nextType === 'EXACT_MATCH') {
+                              updateQuestion(originalIndex, {
+                                questionType: 'EXACT_MATCH',
+                                options: [],
+                                correctOptionId:
+                                  q.acceptedAnswers?.[0] ??
+                                  (q.options.some((o) => o.optionId === q.correctOptionId)
+                                    ? ''
+                                    : q.correctOptionId),
+                                acceptedAnswers: q.acceptedAnswers ?? [],
+                              });
+                            } else {
+                              const restoredOptions =
+                                q.options.length >= 2
+                                  ? q.options
+                                  : [
+                                      { optionId: 'a', label: '' },
+                                      { optionId: 'b', label: '' },
+                                      { optionId: 'c', label: '' },
+                                      { optionId: 'd', label: '' },
+                                    ];
+                              updateQuestion(originalIndex, {
+                                questionType: 'MULTIPLE_CHOICE',
+                                options: restoredOptions,
+                                correctOptionId: restoredOptions[0]?.optionId ?? 'a',
+                                acceptedAnswers: undefined,
+                              });
+                            }
+                          }}
+                          className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
+                        >
+                          <option value="MULTIPLE_CHOICE">Multiple Choice (2–8 options)</option>
+                          <option value="EXACT_MATCH">Exact-Match Blank Answer</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                          Question topic (optional)
+                        </label>
+                        <input
+                          value={q.topic ?? ''}
+                          maxLength={80}
+                          onChange={(e) =>
+                            updateQuestion(originalIndex, { topic: e.target.value })
+                          }
+                          placeholder={`Defaults to "${topic || 'General'}"`}
+                          className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                        />
+                      </div>
                     </div>
 
-                    {q.options.length < 8 && (
-                      <button
-                        type="button"
-                        onClick={() => addOption(originalIndex)}
-                        className="mt-2.5 text-xs font-medium text-cyan-300 hover:text-cyan-200"
-                      >
-                        + Add another option ({q.options.length}/8)
-                      </button>
+                    {qType === 'MULTIPLE_CHOICE' ? (
+                      <>
+                        {/* Options Grid */}
+                        <div className="mt-3.5 grid gap-3 sm:grid-cols-2">
+                          {q.options.map((option, optIdx) => {
+                            const isCorrect = option.optionId === q.correctOptionId;
+                            return (
+                              <div key={option.optionId} className="space-y-1">
+                                <div className="flex items-center justify-between">
+                                  <label className="text-[11px] font-semibold text-slate-300">
+                                    Option {option.optionId.toUpperCase()}
+                                    {isCorrect ? (
+                                      <span className="ml-1.5 text-emerald-300">· Correct</span>
+                                    ) : null}
+                                  </label>
+                                  {q.options.length > 2 && (
+                                    <button
+                                      type="button"
+                                      onClick={() => removeOption(originalIndex, optIdx)}
+                                      className="text-[10px] text-slate-500 hover:text-rose-300"
+                                    >
+                                      Remove
+                                    </button>
+                                  )}
+                                </div>
+                                <input
+                                  value={option.label}
+                                  maxLength={1000}
+                                  onChange={(e) => updateOption(originalIndex, optIdx, e.target.value)}
+                                  placeholder={`Answer choice ${option.optionId.toUpperCase()}`}
+                                  className={[
+                                    'w-full rounded-xl border bg-slate-950/90 px-3 py-2 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400',
+                                    isCorrect ? 'border-emerald-400/45' : 'border-slate-700/80',
+                                  ].join(' ')}
+                                />
+                              </div>
+                            );
+                          })}
+                        </div>
+
+                        {q.options.length < 8 && (
+                          <button
+                            type="button"
+                            onClick={() => addOption(originalIndex)}
+                            className="mt-2.5 text-xs font-medium text-cyan-300 hover:text-cyan-200"
+                          >
+                            + Add another option ({q.options.length}/8)
+                          </button>
+                        )}
+                      </>
+                    ) : (
+                      <div className="mt-3.5 space-y-3 rounded-2xl border border-cyan-400/20 bg-slate-950/75 p-3.5">
+                        <div>
+                          <label className="mb-1 block text-[11px] font-semibold text-emerald-200">
+                            Expected exact-match answer
+                          </label>
+                          <input
+                            value={q.correctOptionId}
+                            maxLength={256}
+                            onChange={(e) => {
+                              const primary = e.target.value;
+                              const existingRest = (q.acceptedAnswers ?? []).slice(1);
+                              updateQuestion(originalIndex, {
+                                correctOptionId: primary,
+                                acceptedAnswers: primary.trim()
+                                  ? [primary, ...existingRest]
+                                  : existingRest,
+                              });
+                            }}
+                            placeholder="e.g. Consistent Hashing"
+                            className="w-full rounded-xl border border-emerald-400/40 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                          />
+                        </div>
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                            Additional accepted aliases (optional, separated by |)
+                          </label>
+                          <input
+                            value={(q.acceptedAnswers ?? []).slice(1).join(' | ')}
+                            maxLength={512}
+                            onChange={(e) => {
+                              const aliases = e.target.value
+                                .split('|')
+                                .map((s) => s.trim())
+                                .filter(Boolean);
+                              const primary = q.correctOptionId.trim();
+                              updateQuestion(originalIndex, {
+                                acceptedAnswers: primary ? [primary, ...aliases] : aliases,
+                              });
+                            }}
+                            placeholder="e.g. hash ring | consistent hash"
+                            className="w-full rounded-xl border border-slate-700/80 bg-slate-950 px-3 py-2 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                          />
+                          <p className="mt-1 text-[10px] text-slate-500">
+                            Server normalizes extra whitespace and capitalization automatically during grading.
+                          </p>
+                        </div>
+                      </div>
                     )}
 
                     {/* Parameters row */}
                     <div className="mt-4 grid gap-3 sm:grid-cols-3">
-                      <div>
-                        <label className="mb-1 block text-[11px] font-medium text-slate-400">
-                          Correct option
-                        </label>
-                        <select
-                          value={q.correctOptionId}
-                          onChange={(e) =>
-                            updateQuestion(originalIndex, { correctOptionId: e.target.value })
-                          }
-                          className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
-                        >
-                          {q.options.map((o) => (
-                            <option key={o.optionId} value={o.optionId}>
-                              Option {o.optionId.toUpperCase()}
-                            </option>
-                          ))}
-                        </select>
-                      </div>
+                      {qType === 'MULTIPLE_CHOICE' && (
+                        <div>
+                          <label className="mb-1 block text-[11px] font-medium text-slate-400">
+                            Correct option
+                          </label>
+                          <select
+                            value={q.correctOptionId}
+                            onChange={(e) =>
+                              updateQuestion(originalIndex, { correctOptionId: e.target.value })
+                            }
+                            className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
+                          >
+                            {q.options.map((o) => (
+                              <option key={o.optionId} value={o.optionId}>
+                                Option {o.optionId.toUpperCase()}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      )}
 
                       <div>
                         <label className="mb-1 block text-[11px] font-medium text-slate-400">
@@ -1335,34 +1695,56 @@ export function QuestionBankWorkspace({
                 {previewQuestion.prompt || 'Untitled question prompt'}
               </h3>
 
-              <div className="mt-6 grid gap-3 sm:grid-cols-2">
-                {previewQuestion.options.map((opt) => {
-                  const isCorrect = opt.optionId === previewQuestion.correctOptionId;
-                  return (
-                    <div
-                      key={opt.optionId}
-                      className={[
-                        'answer-tile flex items-center gap-3.5 rounded-2xl p-4',
-                        previewRevealAnswer && isCorrect ? 'answer-tile-correct' : '',
-                      ].join(' ')}
-                    >
-                      <span
+              {(previewQuestion.questionType ?? 'MULTIPLE_CHOICE') === 'EXACT_MATCH' ? (
+                <div className="mt-6 space-y-3 rounded-2xl border border-slate-700/80 bg-slate-950/75 p-5">
+                  <p className="text-xs font-medium text-slate-400">
+                    Student blank-answer input preview
+                  </p>
+                  <input
+                    type="text"
+                    readOnly
+                    value={previewRevealAnswer ? previewQuestion.correctOptionId : ''}
+                    placeholder="Student types exact-match answer here…"
+                    className="w-full rounded-xl border border-cyan-400/35 bg-[#070b18] px-4 py-3 text-sm text-white outline-none"
+                  />
+                  {previewRevealAnswer &&
+                    previewQuestion.acceptedAnswers &&
+                    previewQuestion.acceptedAnswers.length > 1 && (
+                      <p className="text-xs text-emerald-300">
+                        Accepted variants: {previewQuestion.acceptedAnswers.join(' · ')}
+                      </p>
+                    )}
+                </div>
+              ) : (
+                <div className="mt-6 grid gap-3 sm:grid-cols-2">
+                  {previewQuestion.options.map((opt) => {
+                    const isCorrect = opt.optionId === previewQuestion.correctOptionId;
+                    return (
+                      <div
+                        key={opt.optionId}
                         className={[
-                          'grid h-9 w-9 shrink-0 place-items-center rounded-xl border font-mono text-xs font-bold uppercase',
-                          previewRevealAnswer && isCorrect
-                            ? 'border-emerald-300/60 bg-emerald-400/20 text-emerald-100'
-                            : 'border-slate-700 bg-slate-900 text-slate-300',
+                          'answer-tile flex items-center gap-3.5 rounded-2xl p-4',
+                          previewRevealAnswer && isCorrect ? 'answer-tile-correct' : '',
                         ].join(' ')}
                       >
-                        {opt.optionId}
-                      </span>
-                      <span className="text-sm font-medium text-slate-100">
-                        {opt.label || '(Empty option)'}
-                      </span>
-                    </div>
-                  );
-                })}
-              </div>
+                        <span
+                          className={[
+                            'grid h-9 w-9 shrink-0 place-items-center rounded-xl border font-mono text-xs font-bold uppercase',
+                            previewRevealAnswer && isCorrect
+                              ? 'border-emerald-300/60 bg-emerald-400/20 text-emerald-100'
+                              : 'border-slate-700 bg-slate-900 text-slate-300',
+                          ].join(' ')}
+                        >
+                          {opt.optionId}
+                        </span>
+                        <span className="text-sm font-medium text-slate-100">
+                          {opt.label || '(Empty option)'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
 
               {previewRevealAnswer && previewQuestion.explanation && (
                 <div className="mt-5 rounded-2xl border border-cyan-400/25 bg-cyan-500/8 p-4 text-xs leading-relaxed text-cyan-100">
@@ -1371,7 +1753,7 @@ export function QuestionBankWorkspace({
                 </div>
               )}
 
-              {!MatchQuestionSchema.safeParse(previewQuestion).success && (
+              {!isQuestionEntryValid(previewQuestion) && (
                 <div className="mt-4 flex items-center gap-2 text-xs text-amber-300">
                   <AlertTriangle className="h-4 w-4 shrink-0" />
                   <span>This question still has incomplete fields in the editor.</span>

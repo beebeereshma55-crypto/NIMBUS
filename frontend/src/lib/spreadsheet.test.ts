@@ -238,3 +238,40 @@ test('XLSX importer rejects truncated, malformed, and oversized input buffers gr
     /missing ZIP directory/,
   );
 });
+
+test('CSV and XLSX round-trip EXACT_MATCH questions with topic and acceptedAnswers', async () => {
+  const mixed = [
+    STARTER_QUESTIONS[0],
+    {
+      questionId: 'exact_001',
+      orderIndex: 1,
+      questionType: 'EXACT_MATCH' as const,
+      topic: 'Storage',
+      prompt: 'Name the embedded SQL engine in Cloudflare Durable Objects.',
+      options: [],
+      correctOptionId: 'SQLite',
+      acceptedAnswers: ['SQLite', 'DO SQLite'],
+      explanation: 'SQLite runs inside each DO.',
+      timeLimitSec: 60,
+      basePoints: 500,
+    },
+  ];
+
+  const csv = serializeQuestionsToCsv(mixed);
+  const stagedCsv = await stageQuestionFileImport({ fileName: 'mixed.csv', textContent: csv });
+  assert.equal(stagedCsv.invalidRows.length, 0);
+  assert.equal(stagedCsv.validQuestions.length, 2);
+  assert.equal(stagedCsv.validQuestions[1].questionType, 'EXACT_MATCH');
+  assert.equal(stagedCsv.validQuestions[1].topic, 'Storage');
+  assert.deepEqual(stagedCsv.validQuestions[1].acceptedAnswers, ['SQLite', 'DO SQLite']);
+
+  const xlsx = serializeQuestionsToXlsx(mixed);
+  const stagedXlsx = await stageQuestionFileImport({
+    fileName: 'mixed.xlsx',
+    arrayBuffer: xlsx.buffer.slice(xlsx.byteOffset, xlsx.byteOffset + xlsx.byteLength) as ArrayBuffer,
+  });
+  assert.equal(stagedXlsx.invalidRows.length, 0);
+  assert.equal(stagedXlsx.validQuestions.length, 2);
+  assert.equal(stagedXlsx.validQuestions[1].questionType, 'EXACT_MATCH');
+  assert.equal(stagedXlsx.validQuestions[1].correctOptionId, 'SQLite');
+});

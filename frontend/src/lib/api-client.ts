@@ -1,8 +1,11 @@
 import type {
+  AdminMatchResultsResponse,
   ApiErrorEnvelope,
   CreateMatchRequest,
   JoinMatchRequest,
   JoinMatchResponse,
+  LocalQuestionPack,
+  ParticipantMyResultsResponse,
   PublicMatchStatusResponse,
   ReconnectMatchResponse,
   WorkerHealthResponse,
@@ -161,6 +164,53 @@ export class NimbusApiClient {
     return this.request(
       `/api/matches/${encodeURIComponent(matchId)}/sessions/revoke`,
       { method: 'POST', body: JSON.stringify(input) },
+      true,
+    );
+  }
+
+  matchResults(matchId: string): Promise<AdminMatchResultsResponse> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/results`, {}, true);
+  }
+
+  retryArchive(
+    matchId: string,
+  ): Promise<{
+    readonly flushResult: Record<string, unknown>;
+    readonly outbox: import('../contracts/api').ArchiveOutboxRecord | null;
+  }> {
+    return this.request(
+      `/api/matches/${encodeURIComponent(matchId)}/archive-retry`,
+      { method: 'POST' },
+      true,
+    );
+  }
+
+  myMatchResults(
+    matchId: string,
+    tokens: { readonly reconnectToken?: string; readonly sessionToken?: string },
+  ): Promise<ParticipantMyResultsResponse> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/my-results`, {
+      method: 'POST',
+      body: JSON.stringify(tokens),
+    });
+  }
+
+  listQuestionPacks(): Promise<{ readonly packs: LocalQuestionPack[] }> {
+    return this.request('/api/question-packs', {}, true);
+  }
+
+  upsertQuestionPack(pack: LocalQuestionPack): Promise<{ readonly pack: LocalQuestionPack }> {
+    return this.request(
+      `/api/question-packs/${encodeURIComponent(pack.packId)}`,
+      { method: 'PUT', body: JSON.stringify(pack) },
+      true,
+    );
+  }
+
+  deleteQuestionPack(packId: string): Promise<{ readonly deleted: boolean; readonly packId: string }> {
+    return this.request(
+      `/api/question-packs/${encodeURIComponent(packId)}`,
+      { method: 'DELETE' },
       true,
     );
   }
