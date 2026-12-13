@@ -124,6 +124,14 @@ test('getAvailableHostCommands exposes correct lifecycle commands per game and s
 test('buildJoinLink and generateQrMatrix produce valid link and square QR matrix', () => {
   const url = buildJoinLink('https://nimbus.rgukt.edu/', 'm_abc12345');
   assert.equal(url, 'https://nimbus.rgukt.edu/play?matchId=m_abc12345');
+  assert.equal(
+    buildJoinLink('https://nimbus.rgukt.edu/', 'm_abc12345', 'LIVE_QUIZ'),
+    'https://nimbus.rgukt.edu/play?matchId=m_abc12345',
+  );
+  assert.equal(
+    buildJoinLink('https://nimbus.rgukt.edu/', 'm_tug001', 'TUG_OF_WAR'),
+    'https://nimbus.rgukt.edu/play?matchId=m_tug001&entry=team',
+  );
   const matrix = generateQrMatrix(url);
   assert.ok(matrix.length >= 21);
   assert.equal(matrix.length, matrix[0].length);

@@ -542,7 +542,11 @@ export function AdminAccessPage() {
 
   const joinUrl = useMemo(() => {
     if (!selectedMatch) return '';
-    return buildJoinLink(window.location.origin, selectedMatch.engine.matchId);
+    return buildJoinLink(
+      window.location.origin,
+      selectedMatch.engine.matchId,
+      selectedMatch.engine.gameType,
+    );
   }, [selectedMatch]);
 
   // UNAUTHENTICATED SIGN-IN VIEW

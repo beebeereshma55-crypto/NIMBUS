@@ -313,7 +313,11 @@ export function ProjectorPage() {
   }, [selectedMatch]);
 
   const joinUrl = selectedMatch
-    ? buildJoinLink(window.location.origin, selectedMatch.engine.matchId)
+    ? buildJoinLink(
+        window.location.origin,
+        selectedMatch.engine.matchId,
+        selectedMatch.engine.gameType,
+      )
     : '';
 
   return (

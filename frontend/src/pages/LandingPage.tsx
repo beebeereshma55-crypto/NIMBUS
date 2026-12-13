@@ -42,7 +42,7 @@ export function LandingPage() {
               </p>
 
               <div className="mt-8 flex flex-wrap items-center gap-3">
-                <Link to="/play">
+                <Link to="/play?entry=arena">
                   <Button size="md" rightIcon={<ArrowRight className="h-4 w-4" />}>
                     Join as Participant
                   </Button>
@@ -116,7 +116,10 @@ export function LandingPage() {
 
         {/* Dimensional Game Mode Showcase */}
         <section aria-label="Competition modes" className="grid gap-6 md:grid-cols-2">
-          <Link to="/play" className="mode-card-3d mode-card-quiz group flex flex-col justify-between">
+          <Link
+            to="/play?entry=arena"
+            className="mode-card-3d mode-card-quiz group flex flex-col justify-between"
+          >
             <div>
               <div className="flex items-center justify-between gap-3">
                 <div className="grid h-12 w-12 place-items-center rounded-2xl border border-cyan-400/30 bg-cyan-400/12 text-cyan-300">
@@ -143,7 +146,10 @@ export function LandingPage() {
             </div>
           </Link>
 
-          <Link to="/play" className="mode-card-3d mode-card-tug group flex flex-col justify-between">
+          <Link
+            to="/play?entry=team"
+            className="mode-card-3d mode-card-tug group flex flex-col justify-between"
+          >
             <div>
               <div className="flex items-center justify-between gap-3">
                 <div className="grid h-12 w-12 place-items-center rounded-2xl border border-amber-400/30 bg-amber-400/12 text-amber-300">

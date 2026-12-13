@@ -2,27 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } fro
 import {
   AlertCircle,
   ArrowLeft,
-  ArrowRight,
   CheckCircle2,
-  Clock3,
   Crown,
   LogOut,
   PauseCircle,
-  RefreshCw,
-  ShieldCheck,
   Swords,
   Trophy,
   Users,
-  Wifi,
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { LeaderboardTable } from '../components/arena/LeaderboardTable';
+import { ParticipantEntryView } from '../components/arena/ParticipantEntryView';
 import { StudentQuestionTimerHeader } from '../components/arena/QuestionCountdown';
 import { TugOfWarRope3D } from '../components/arena/TugOfWarRope3D';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
 import { ConnectionStatus, type ConnectionHealthState } from '../components/ui/ConnectionStatus';
-import { Input } from '../components/ui/Input';
 import { MatchTypeBadge } from '../components/ui/StatusBadge';
 import type {
   GameMode,
@@ -50,6 +45,12 @@ import {
   formatRevealPolicy,
   formatScoreMilli,
 } from '../lib/match-rules';
+import {
+  resolveEffectiveEntryMode,
+  resolveInitialEntryIntent,
+  shouldPromptForTeamSelectionBeforeJoin,
+  type ParticipantEntryIntent,
+} from '../lib/participant-entry';
 import type { FatalWsAuthError, RealtimeCredential, RealtimeStatus } from '../lib/realtime-client';
 import { serverClock } from '../lib/server-clock';
 import { soundEffects } from '../lib/sound-effects';
@@ -156,6 +157,36 @@ export function StudentArenaPage() {
       : '',
   );
   const [fatalSessionBanner, setFatalSessionBanner] = useState<string | null>(null);
+  const [teamPromptNotice, setTeamPromptNotice] = useState('');
+
+  const entryIntent = useMemo(
+    () => resolveInitialEntryIntent(searchParams),
+    [searchParams],
+  );
+  const effectiveEntryMode = useMemo(
+    () => resolveEffectiveEntryMode(entryIntent, previewMatch),
+    [entryIntent, previewMatch],
+  );
+
+  const handleSelectEntryMode = useCallback(
+    (nextMode: ParticipantEntryIntent) => {
+      setError('');
+      setTeamPromptNotice('');
+      const nextParams = new URLSearchParams(searchParams);
+      nextParams.set('entry', nextMode);
+
+      const previewConflicts =
+        (nextMode === 'arena' && previewMatch?.gameType === 'TUG_OF_WAR') ||
+        (nextMode === 'team' && previewMatch?.gameType === 'LIVE_QUIZ');
+      if (previewConflicts) {
+        setPreviewMatch(null);
+        setMatchId('');
+        nextParams.delete('matchId');
+      }
+      setSearchParams(nextParams, { replace: true });
+    },
+    [previewMatch, searchParams, setSearchParams],
+  );
 
   const tugAdvanceTimerRef = useRef<number | null>(null);
   const autoResumeAttemptedRef = useRef(false);
@@ -566,6 +597,19 @@ export function StudentArenaPage() {
       setResultsPublished(status.resultsPublished);
       setFatalSessionBanner(null);
 
+      if (shouldPromptForTeamSelectionBeforeJoin(effectiveEntryMode, status.gameType)) {
+        const nextParams = new URLSearchParams(searchParams);
+        nextParams.set('entry', 'team');
+        nextParams.set('matchId', cleanMatchId);
+        setSearchParams(nextParams, { replace: true });
+        setTeamPromptNotice(
+          'This match is Tug of War. Choose Team A or Team B below, then submit to join your squad.',
+        );
+        return;
+      }
+
+      setTeamPromptNotice('');
+
       if (status.status !== 'LOBBY' && status.status !== 'CREATED') {
         throw new Error(
           `This match is currently ${formatMatchStatus(status.status).toLowerCase()} and is not accepting new registrations.`,
@@ -722,214 +766,35 @@ export function StudentArenaPage() {
         </div>
 
         {!joined ? (
-          <div className="surface-panel grid overflow-hidden rounded-3xl lg:grid-cols-[0.86fr_1.14fr]">
-            {/* Left Gateway Visual Panel */}
-            <aside className="relative hidden flex-col justify-between overflow-hidden border-r border-slate-800/80 bg-gradient-to-br from-[#0c1b36] via-[#080d1e] to-[#151133] p-9 lg:flex">
-              <div className="relative z-10">
-                <p className="text-xs font-semibold text-cyan-300">Student Arena Gateway</p>
-                <h1 className="mt-4 font-display text-4xl font-black leading-tight text-white">
-                  Enter the live
-                  <br />
-                  <span className="arena-title-accent">competition.</span>
-                </h1>
-                <p className="mt-4 max-w-xs text-sm leading-relaxed text-slate-300">
-                  No student account needed. Join directly with your host&apos;s match code and
-                  7-digit Student ID.
-                </p>
-
-                {previewMatch ? (
-                  <div className="mt-8 rounded-2xl border border-cyan-400/30 bg-[#070c1b]/85 p-5">
-                    <MatchTypeBadge gameType={previewMatch.gameType} mode={previewMatch.mode} />
-                    <p className="mt-2 font-display text-lg font-bold text-white">
-                      {previewMatch.title}
-                    </p>
-                    <div className="mt-3 flex flex-wrap gap-x-3 gap-y-1 text-xs text-slate-400">
-                      <span>Status: {formatMatchStatus(previewMatch.status)}</span>
-                      <span aria-hidden="true">·</span>
-                      <span>{previewMatch.questionCount} questions</span>
-                    </div>
-                  </div>
-                ) : null}
-              </div>
-
-              <div className="relative z-10 space-y-3 border-t border-slate-800/80 pt-6 text-xs text-slate-400">
-                <p className="flex items-center gap-2.5">
-                  <ShieldCheck className="h-4 w-4 shrink-0 text-emerald-300" />
-                  Match-scoped session with duplicate Student ID protection
-                </p>
-                <p className="flex items-center gap-2.5">
-                  <Wifi className="h-4 w-4 shrink-0 text-cyan-300" />
-                  Automatic WebSocket reconnect with full state restoration
-                </p>
-                <p className="flex items-center gap-2.5">
-                  <Clock3 className="h-4 w-4 shrink-0 text-amber-300" />
-                  Authoritative server timers and tie-break scoring
-                </p>
-              </div>
-            </aside>
-
-            {/* Right Join Form */}
-            <div className="p-6 sm:p-10">
-              <p className="text-xs font-semibold text-cyan-300">NIMBUS · Participant Entry</p>
-              <h2 className="mt-2 font-display text-2xl font-extrabold text-white sm:text-3xl">
-                Join a match
-              </h2>
-              <p className="mt-2 text-sm text-slate-400">
-                Enter the match code from the projector or host screen.
-              </p>
-
-              {savedSession ? (
-                <div className="mt-6 rounded-2xl border border-emerald-400/35 bg-emerald-500/10 p-4">
-                  <p className="text-sm font-semibold text-emerald-100">
-                    Active session found for {savedSession.displayName}
-                  </p>
-                  <p className="mt-1 text-xs text-emerald-200/80">
-                    Match <span className="font-mono">{savedSession.matchId}</span>
-                    {savedSession.teamId ? ` · Team ${savedSession.teamId}` : ''}
-                  </p>
-                  <div className="mt-3 flex flex-wrap gap-2">
-                    <Button
-                      size="sm"
-                      variant="emerald"
-                      loading={busy}
-                      onClick={() => void handleResumeSavedSession()}
-                      leftIcon={<RefreshCw className="h-3.5 w-3.5" />}
-                    >
-                      Reconnect to match
-                    </Button>
-                    <Button
-                      size="sm"
-                      variant="ghost"
-                      onClick={() => {
-                        clearStudentSession(savedSession.matchId);
-                        setSavedSession(null);
-                      }}
-                    >
-                      Dismiss
-                    </Button>
-                  </div>
-                </div>
-              ) : null}
-
-              <form onSubmit={handleJoin} className="mt-7 space-y-5">
-                <div className="flex items-end gap-2">
-                  <div className="flex-1">
-                    <Input
-                      label="Match code"
-                      placeholder="e.g. m_a1b2c3d4"
-                      value={matchId}
-                      onChange={(e) => setMatchId(e.target.value.trim())}
-                      required
-                      minLength={4}
-                      maxLength={64}
-                    />
-                  </div>
-                  <Button
-                    variant="secondary"
-                    size="md"
-                    loading={checkingMatch}
-                    disabled={matchId.trim().length < 4}
-                    onClick={() => void lookupMatch(matchId)}
-                  >
-                    Check
-                  </Button>
-                </div>
-
-                {previewMatch ? (
-                  <div className="rounded-xl border border-cyan-400/25 bg-cyan-500/8 px-4 py-3 text-xs text-slate-200 lg:hidden">
-                    <p className="font-semibold text-white">{previewMatch.title}</p>
-                    <p className="mt-1 text-slate-400">
-                      {previewMatch.gameType === 'TUG_OF_WAR' ? 'Tug of War' : 'Live Quiz'} ·{' '}
-                      {formatMatchStatus(previewMatch.status)} · {previewMatch.questionCount}{' '}
-                      questions
-                    </p>
-                  </div>
-                ) : null}
-
-                <Input
-                  label="Display name"
-                  placeholder="Name shown on the arena leaderboard"
-                  value={displayName}
-                  onChange={(e) => setDisplayName(e.target.value)}
-                  required
-                  maxLength={48}
-                />
-
-                <Input
-                  label="7-digit Student ID"
-                  placeholder="2100001"
-                  value={studentId}
-                  onChange={(e) => setStudentId(e.target.value.replace(/\D/g, '').slice(0, 7))}
-                  required
-                  inputMode="numeric"
-                  pattern="\d{7}"
-                  maxLength={7}
-                  hint="Exactly 7 numeric digits. Never shown to other students."
-                />
-
-                {(!previewMatch || previewMatch.gameType === 'TUG_OF_WAR') && (
-                  <div>
-                    <p className="mb-2 text-xs font-semibold text-slate-300">
-                      Team selection{' '}
-                      <span className="font-normal text-slate-400">
-                        {previewMatch?.gameType === 'TUG_OF_WAR'
-                          ? '(Required for Tug of War · max 5 per team)'
-                          : '(Used when joining Tug of War)'}
-                      </span>
-                    </p>
-                    <div className="grid grid-cols-2 gap-3">
-                      <button
-                        type="button"
-                        onClick={() => setTeamId('A')}
-                        aria-pressed={teamId === 'A'}
-                        className={[
-                          'min-h-12 rounded-xl border px-4 text-sm font-bold transition-colors',
-                          teamId === 'A'
-                            ? 'border-cyan-400/70 bg-cyan-400/15 text-cyan-100'
-                            : 'border-slate-700/80 bg-[#070c1b] text-slate-400 hover:border-slate-600 hover:text-slate-200',
-                        ].join(' ')}
-                      >
-                        Team A
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setTeamId('B')}
-                        aria-pressed={teamId === 'B'}
-                        className={[
-                          'min-h-12 rounded-xl border px-4 text-sm font-bold transition-colors',
-                          teamId === 'B'
-                            ? 'border-amber-400/70 bg-amber-400/15 text-amber-100'
-                            : 'border-slate-700/80 bg-[#070c1b] text-slate-400 hover:border-slate-600 hover:text-slate-200',
-                        ].join(' ')}
-                      >
-                        Team B
-                      </button>
-                    </div>
-                  </div>
-                )}
-
-                {error ? (
-                  <div
-                    role="alert"
-                    className="flex items-start gap-2.5 rounded-xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-200"
-                  >
-                    <AlertCircle className="mt-0.5 h-4 w-4 shrink-0" />
-                    <span>{error}</span>
-                  </div>
-                ) : null}
-
-                <Button
-                  type="submit"
-                  size="lg"
-                  fullWidth
-                  loading={busy}
-                  rightIcon={<ArrowRight className="h-4 w-4" />}
-                >
-                  Enter Waiting Room
-                </Button>
-              </form>
-            </div>
-          </div>
+          <ParticipantEntryView
+            effectiveMode={effectiveEntryMode}
+            onSelectMode={handleSelectEntryMode}
+            matchId={matchId}
+            onMatchIdChange={setMatchId}
+            displayName={displayName}
+            onDisplayNameChange={setDisplayName}
+            studentId={studentId}
+            onStudentIdChange={setStudentId}
+            teamId={teamId}
+            onTeamIdChange={(nextTeam) => {
+              setTeamId(nextTeam);
+              setTeamPromptNotice('');
+            }}
+            previewMatch={previewMatch}
+            checkingMatch={checkingMatch}
+            onCheckMatch={() => void lookupMatch(matchId)}
+            savedSession={savedSession}
+            onResumeSavedSession={() => void handleResumeSavedSession()}
+            onDismissSavedSession={() => {
+              if (!savedSession) return;
+              clearStudentSession(savedSession.matchId);
+              setSavedSession(null);
+            }}
+            busy={busy}
+            error={error}
+            teamPromptNotice={teamPromptNotice}
+            onSubmit={handleJoin}
+          />
         ) : (
           /* ================= ACTIVE PARTICIPANT ARENA ================= */
           <div className="space-y-6">

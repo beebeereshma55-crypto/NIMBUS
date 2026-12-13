@@ -322,7 +322,8 @@ export function classifyAdminMatchResultsState(params: {
   return 'not_completed';
 }
 
-export function buildJoinLink(origin: string, matchId: string): string {
+export function buildJoinLink(origin: string, matchId: string, gameType?: GameType): string {
   const cleanOrigin = origin.replace(/\/$/, '');
-  return `${cleanOrigin}/play?matchId=${encodeURIComponent(matchId)}`;
+  const entrySuffix = gameType === 'TUG_OF_WAR' ? '&entry=team' : '';
+  return `${cleanOrigin}/play?matchId=${encodeURIComponent(matchId)}${entrySuffix}`;
 }
