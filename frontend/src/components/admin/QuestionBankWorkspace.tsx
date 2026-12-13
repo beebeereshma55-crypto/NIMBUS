@@ -25,7 +25,6 @@ import {
   type MatchQuestionInput,
   type QuestionType,
 } from '../../contracts/api';
-import { getAdminToken } from '../../lib/admin-session';
 import { NimbusApiClient } from '../../lib/api-client';
 import {
   DRAFT_STORAGE_KEY,
@@ -133,7 +132,7 @@ export function QuestionBankWorkspace({
   onUsePackInMatch,
 }: QuestionBankWorkspaceProps) {
   const apiClient = useMemo(
-    () => providedApi ?? new NimbusApiClient({ getAccessToken: () => getAdminToken() }),
+    () => providedApi ?? new NimbusApiClient(),
     [providedApi],
   );
 

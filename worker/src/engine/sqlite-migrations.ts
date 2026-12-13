@@ -72,6 +72,38 @@ export const COORDINATOR_MIGRATIONS: readonly SqlMigration[] = [
       );`,
     ],
   },
+  {
+    version: 3,
+    description: 'Add single-administrator password credential, server-side sessions, and persistent login rate limits',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS admin_credentials (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        admin_id TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        password_version INTEGER NOT NULL DEFAULT 1,
+        initialized_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE TABLE IF NOT EXISTS admin_sessions (
+        session_id TEXT PRIMARY KEY,
+        session_token_hash TEXT NOT NULL UNIQUE,
+        admin_id TEXT NOT NULL,
+        password_version INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        revoked_at_ms INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
+        ON admin_sessions (expires_at_ms ASC);`,
+      `CREATE TABLE IF NOT EXISTS admin_login_rate_limits (
+        rate_key TEXT PRIMARY KEY,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        window_started_at_ms INTEGER NOT NULL,
+        locked_until_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
+      );`,
+    ],
+  },
 ];
 
 /**

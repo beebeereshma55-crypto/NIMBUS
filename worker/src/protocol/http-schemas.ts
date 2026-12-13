@@ -18,9 +18,44 @@ export const AuthorizedRosterEntrySchema = z.object({
   section: z.string().trim().max(32).optional(),
 });
 
-export const AdminLoginRequestSchema = z.object({
-  token: z.string().trim().min(16).max(1024),
-});
+export const ADMIN_PASSWORD_MIN_LENGTH = 12;
+export const ADMIN_PASSWORD_MAX_LENGTH = 128;
+
+export const AdminLoginRequestSchema = z
+  .object({
+    password: z.string().min(1, 'Password is required').max(ADMIN_PASSWORD_MAX_LENGTH),
+  })
+  .strict();
+
+export const AdminChangePasswordRequestSchema = z
+  .object({
+    currentPassword: z.string().min(1, 'Current password is required').max(ADMIN_PASSWORD_MAX_LENGTH),
+    newPassword: z
+      .string()
+      .min(ADMIN_PASSWORD_MIN_LENGTH, 'New password must be at least 12 characters')
+      .max(ADMIN_PASSWORD_MAX_LENGTH, 'New password must be at most 128 characters'),
+    confirmPassword: z
+      .string()
+      .min(1, 'Please confirm your new password')
+      .max(ADMIN_PASSWORD_MAX_LENGTH),
+  })
+  .strict()
+  .superRefine((val, ctx) => {
+    if (val.newPassword !== val.confirmPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['confirmPassword'],
+        message: 'New password and confirmation do not match',
+      });
+    }
+    if (val.newPassword === val.currentPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['newPassword'],
+        message: 'New password must be different from the current password',
+      });
+    }
+  });
 
 export const QuestionTypeSchema = z.enum(['MULTIPLE_CHOICE', 'EXACT_MATCH']);
 export const ScoringProfileSchema = z.enum([

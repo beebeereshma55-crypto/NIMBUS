@@ -5,9 +5,8 @@ import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import {
-  clearAdminToken,
+  clearAdminSession,
   getAdminPrincipal,
-  getAdminToken,
 } from '../lib/admin-session';
 import { NimbusApiClient } from '../lib/api-client';
 
@@ -16,9 +15,9 @@ export function QuestionPacksPage() {
   const principal = getAdminPrincipal();
 
   async function handleSignOut(): Promise<void> {
-    const api = new NimbusApiClient({ getAccessToken: () => getAdminToken() });
+    const api = new NimbusApiClient();
     await api.adminLogout().catch(() => {});
-    clearAdminToken();
+    clearAdminSession();
     navigate('/admin/login', { replace: true });
   }
 

@@ -5,7 +5,6 @@ import {
   ArrowLeft,
   BookOpen,
   CheckCircle2,
-  ClipboardPaste,
   Clock3,
   Database,
   Eye,
@@ -61,11 +60,9 @@ import type {
 } from '../contracts/ws';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
 import {
-  clearAdminToken,
+  clearAdminSession,
   getAdminPrincipal,
-  getAdminToken,
   saveAdminPrincipal,
-  saveAdminToken,
   type AdminSessionPrincipal,
 } from '../lib/admin-session';
 import { ApiClientError, NimbusApiClient } from '../lib/api-client';
@@ -95,7 +92,7 @@ import type {
   RealtimeStatus,
 } from '../lib/realtime-client';
 
-type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'archive';
+type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'archive' | 'security';
 
 interface MatchDetails {
   readonly registry: CoordinatorMatchSummary;
@@ -152,9 +149,8 @@ export function AdminAccessPage() {
       ? `${fromLoc.pathname}${typeof fromLoc.search === 'string' ? fromLoc.search : ''}`
       : undefined;
 
-  const [tokenInput, setTokenInput] = useState(() => getAdminToken() ?? '');
-  const [showTokenInput, setShowTokenInput] = useState(false);
-  const [showSetupGuide, setShowSetupGuide] = useState(false);
+  const [passwordInput, setPasswordInput] = useState('');
+  const [showPassword, setShowPassword] = useState(false);
   const [checkingSession, setCheckingSession] = useState(true);
   const [adminPrincipal, setAdminPrincipal] = useState<AdminSessionPrincipal | null>(() =>
     getAdminPrincipal(),
@@ -220,6 +216,16 @@ export function AdminAccessPage() {
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
 
+  // Password & Security tab state (strictly React memory; cleared on submit/unmount)
+  const [currentPassword, setCurrentPassword] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [confirmPassword, setConfirmPassword] = useState('');
+  const [showCurrentPassword, setShowCurrentPassword] = useState(false);
+  const [showNewPassword, setShowNewPassword] = useState(false);
+  const [showConfirmPassword, setShowConfirmPassword] = useState(false);
+  const [changingPassword, setChangingPassword] = useState(false);
+  const [passwordChangeError, setPasswordChangeError] = useState('');
+
   const continueToRequestedPage = useCallback(() => {
     if (typeof returnTo === 'string' && returnTo.startsWith('/') && !returnTo.startsWith('//')) {
       navigate(returnTo, { replace: true });
@@ -230,10 +236,10 @@ export function AdminAccessPage() {
     }
   }, [location.pathname, navigate, returnTo]);
 
-  // Verify active admin session via in-memory Bearer token or HttpOnly session cookie across reloads
+  // Verify active admin session via HttpOnly session cookie across reloads
   useEffect(() => {
     let cancelled = false;
-    const candidate = new NimbusApiClient({ getAccessToken: () => getAdminToken() });
+    const candidate = new NimbusApiClient();
     setCheckingSession(true);
     void candidate
       .adminMe()
@@ -265,11 +271,10 @@ export function AdminAccessPage() {
         }
       })
       .catch(() => {
-        clearAdminToken();
+        clearAdminSession();
         if (!cancelled) {
           setApi(null);
           setAdminPrincipal(null);
-          setTokenInput('');
         }
       })
       .finally(() => {
@@ -294,6 +299,16 @@ export function AdminAccessPage() {
     }, 1000);
     return () => window.clearInterval(id);
   }, [selectedMatch?.engine.status, lobbyOpenedAtMs]);
+
+  // Ensure any typed password inputs are cleared from component memory on unmount
+  useEffect(() => {
+    return () => {
+      setPasswordInput('');
+      setCurrentPassword('');
+      setNewPassword('');
+      setConfirmPassword('');
+    };
+  }, []);
 
   const handleHostMessage = useCallback((message: ServerWsMessage) => {
     switch (message.type) {
@@ -524,15 +539,46 @@ export function AdminAccessPage() {
     URL.revokeObjectURL(url);
   }
 
+  function resetLocalAdminState(nextNotice: string): void {
+    clearAdminSession();
+    setApi(null);
+    setAdminPrincipal(null);
+    setPasswordInput('');
+    setShowPassword(false);
+    setCurrentPassword('');
+    setNewPassword('');
+    setConfirmPassword('');
+    setShowCurrentPassword(false);
+    setShowNewPassword(false);
+    setShowConfirmPassword(false);
+    setPasswordChangeError('');
+    setActiveTab('overview');
+    setMatches([]);
+    setActiveMatchSummary(null);
+    setSelectedMatch(null);
+    setRosterStatus(null);
+    setHostCredential(null);
+    setParticipants([]);
+    setLeaderboard([]);
+    setError('');
+    setNotice(nextNotice);
+  }
+
   async function handleSignIn(e: FormEvent<HTMLFormElement>): Promise<void> {
     e.preventDefault();
+    if (!passwordInput) {
+      setError('Enter the administrator password.');
+      return;
+    }
     setBusy(true);
     setError('');
-    const trimmed = tokenInput.trim();
-    const candidate = new NimbusApiClient({ getAccessToken: () => trimmed });
+    setNotice('');
+    const submittedPassword = passwordInput;
+    const candidate = new NimbusApiClient();
     try {
-      const loginRes = await candidate.adminLogin(trimmed);
-      saveAdminToken(trimmed);
+      const loginRes = await candidate.adminLogin(submittedPassword);
+      setPasswordInput('');
+      setShowPassword(false);
       saveAdminPrincipal(loginRes.admin);
       setAdminPrincipal(loginRes.admin);
       setApi(candidate);
@@ -563,10 +609,12 @@ export function AdminAccessPage() {
       }
       continueToRequestedPage();
     } catch (err) {
+      setPasswordInput('');
+      setShowPassword(false);
       setError(
         err instanceof ApiClientError
           ? err.message
-          : 'Could not verify admin token against the NIMBUS Worker.',
+          : 'Invalid administrator credentials. Please try again.',
       );
     } finally {
       setBusy(false);
@@ -574,22 +622,54 @@ export function AdminAccessPage() {
   }
 
   async function handleSignOut(): Promise<void> {
-    const activeClient = api ?? new NimbusApiClient({ getAccessToken: () => getAdminToken() });
+    const activeClient = api ?? new NimbusApiClient();
     await activeClient.adminLogout().catch(() => {});
-    clearAdminToken();
-    setApi(null);
-    setAdminPrincipal(null);
-    setTokenInput('');
-    setMatches([]);
-    setActiveMatchSummary(null);
-    setSelectedMatch(null);
-    setRosterStatus(null);
-    setHostCredential(null);
-    setParticipants([]);
-    setLeaderboard([]);
-    setError('');
-    setNotice('Signed out cleanly and revoked active admin session.');
+    resetLocalAdminState('Signed out cleanly and revoked active administrator session.');
     navigate('/admin/login', { replace: true });
+  }
+
+  async function handleChangePassword(e: FormEvent<HTMLFormElement>): Promise<void> {
+    e.preventDefault();
+    if (!api) return;
+    setPasswordChangeError('');
+
+    if (!currentPassword) {
+      setPasswordChangeError('Enter your current administrator password.');
+      return;
+    }
+    if (newPassword.length < 12) {
+      setPasswordChangeError('New password must be at least 12 characters long.');
+      return;
+    }
+    if (newPassword !== confirmPassword) {
+      setPasswordChangeError('New password and confirmation do not match.');
+      return;
+    }
+    if (newPassword === currentPassword) {
+      setPasswordChangeError('New password must be different from your current password.');
+      return;
+    }
+
+    setChangingPassword(true);
+    try {
+      await api.changeAdminPassword({
+        currentPassword,
+        newPassword,
+        confirmPassword,
+      });
+      resetLocalAdminState(
+        'Password changed successfully. All previous sessions have been signed out—please sign in with your new password.',
+      );
+      navigate('/admin/login', { replace: true });
+    } catch (err) {
+      setPasswordChangeError(
+        err instanceof ApiClientError
+          ? err.message
+          : 'Could not update administrator password. Please check your entries and try again.',
+      );
+    } finally {
+      setChangingPassword(false);
+    }
   }
 
   async function handleRosterFileChange(event: ChangeEvent<HTMLInputElement>): Promise<void> {
@@ -870,23 +950,23 @@ export function AdminAccessPage() {
               </div>
 
               <p className="relative mt-8 text-xs text-slate-400">
-                Server-verified HMAC admin authentication · RGUKT Ongole Buildathon 2.0
+                Single-administrator password authentication · RGUKT Ongole Buildathon 2.0
               </p>
             </div>
 
             {/* Right Sign-In Form */}
             <div className="flex flex-col justify-center p-7 sm:p-10">
-              <p className="text-xs font-semibold text-cyan-300">Admin Verification</p>
+              <p className="text-xs font-semibold text-cyan-300">Administrator Access</p>
               <h2 className="mt-1.5 font-display text-2xl font-bold text-white">
-                Sign in to Command Center
+                Admin Login
               </h2>
               <p className="mt-2 text-sm text-slate-400">
-                Enter the HMAC bearer token generated for the NIMBUS Worker operator role.
+                Enter the NIMBUS administrator password to open the Command Center.
               </p>
 
               {returnTo && (
                 <div className="mt-4 rounded-xl border border-cyan-400/30 bg-cyan-500/8 px-3.5 py-2.5 text-xs text-cyan-100">
-                  Authentication required to open <code className="font-mono">{returnTo}</code>.
+                  Sign in required to open <code className="font-mono">{returnTo}</code>.
                   You will be redirected automatically after verification.
                 </div>
               )}
@@ -895,45 +975,32 @@ export function AdminAccessPage() {
                 <div>
                   <div className="mb-1.5 flex items-center justify-between">
                     <label
-                      htmlFor="admin-token-input"
+                      htmlFor="admin-password-input"
                       className="text-xs font-medium text-slate-300"
                     >
-                      Admin access token
+                      Admin Password
                     </label>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          void navigator.clipboard?.readText().then((txt) => {
-                            if (txt) setTokenInput(txt.trim());
-                          });
-                        }}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-300 hover:text-cyan-200"
-                      >
-                        <ClipboardPaste className="h-3 w-3" />
-                        Paste
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setShowTokenInput((v) => !v)}
-                        aria-label={showTokenInput ? 'Hide token' : 'Show token'}
-                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200"
-                      >
-                        {showTokenInput ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
-                        {showTokenInput ? 'Hide' : 'Show'}
-                      </button>
-                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setShowPassword((v) => !v)}
+                      aria-label={showPassword ? 'Hide password' : 'Show password'}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                    >
+                      {showPassword ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      {showPassword ? 'Hide' : 'Show'}
+                    </button>
                   </div>
                   <input
-                    id="admin-token-input"
-                    type={showTokenInput ? 'text' : 'password'}
+                    id="admin-password-input"
+                    name="password"
+                    type={showPassword ? 'text' : 'password'}
                     autoComplete="current-password"
-                    placeholder="Paste your signed admin token"
-                    value={tokenInput}
-                    onChange={(e) => setTokenInput(e.target.value)}
+                    placeholder="Enter administrator password"
+                    value={passwordInput}
+                    onChange={(e) => setPasswordInput(e.target.value)}
                     required
-                    minLength={16}
-                    className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 font-mono text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                    maxLength={128}
+                    className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
                   />
                 </div>
 
@@ -956,45 +1023,13 @@ export function AdminAccessPage() {
                 )}
 
                 <Button type="submit" size="lg" fullWidth loading={busy}>
-                  Verify & Enter Console
+                  Sign In
                 </Button>
               </form>
 
-              <div className="mt-5 rounded-2xl border border-slate-800 bg-[#070b18] p-3.5">
-                <button
-                  type="button"
-                  onClick={() => setShowSetupGuide((v) => !v)}
-                  className="flex w-full items-center justify-between text-left text-xs font-semibold text-slate-300 hover:text-white"
-                >
-                  <span className="inline-flex items-center gap-2">
-                    <KeyRound className="h-3.5 w-3.5 text-cyan-300" />
-                    How to generate a local admin token safely
-                  </span>
-                  <span className="text-[11px] text-cyan-300">
-                    {showSetupGuide ? 'Hide' : 'Show'}
-                  </span>
-                </button>
-                {showSetupGuide && (
-                  <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-3 text-[11px] leading-relaxed text-slate-400">
-                    <p>
-                      1. Ensure <code className="font-mono text-slate-200">worker/.dev.vars</code>{' '}
-                      contains a private random <code className="font-mono text-slate-200">ADMIN_AUTH_SECRET</code>{' '}
-                      (generated via <code className="font-mono text-slate-200">openssl rand -base64 48</code>).
-                    </p>
-                    <p>
-                      2. Generate a short-lived signed operator token from{' '}
-                      <code className="font-mono text-slate-200">worker/</code>:
-                    </p>
-                    <pre className="overflow-x-auto rounded-lg bg-[#050814] p-2 font-mono text-[11px] text-cyan-200">
-                      npm run admin:token -- nimbus_operator 12
-                    </pre>
-                  </div>
-                )}
-              </div>
-
-              <p className="mt-4 text-xs leading-relaxed text-slate-400">
-                Tokens are verified via <code className="font-mono text-slate-300">/api/admin/login</code>{' '}
-                and stored via HttpOnly session cookie + page memory (never in localStorage or sessionStorage).
+              <p className="mt-5 text-xs leading-relaxed text-slate-400">
+                Sessions are verified server-side and protected with a secure 8-hour HttpOnly cookie.
+                Students do not need an administrator password to join public competitions.
               </p>
             </div>
           </div>
@@ -1078,6 +1113,7 @@ export function AdminAccessPage() {
               { id: 'live', label: 'Live Control', icon: PlayCircle },
               { id: 'questions', label: 'Question Bank', icon: BookOpen },
               { id: 'archive', label: 'Results & Archive', icon: Archive },
+              { id: 'security', label: 'Password & Security', icon: Lock },
             ] as const
           ).map(({ id, label, icon: Icon }) => (
             <button
@@ -2660,6 +2696,225 @@ export function AdminAccessPage() {
                 </section>
               );
             })()}
+          </div>
+        )}
+        {/* TAB 6: PASSWORD & SECURITY */}
+        {activeTab === 'security' && (
+          <div className="grid gap-6 lg:grid-cols-[0.95fr_1.05fr]">
+            <section className="surface-panel rounded-3xl p-6">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-cyan-400/25 bg-cyan-500/12 text-cyan-300">
+                  <ShieldCheck className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="font-display text-lg font-bold text-white">
+                    Active Administrator Session
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                    NIMBUS uses single-administrator password authentication backed by server-verified
+                    8-hour HttpOnly session cookies.
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5 space-y-3 rounded-2xl border border-slate-800/90 bg-[#070b18] p-4 text-xs">
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">Administrator</span>
+                  <span className="font-mono font-semibold text-white">
+                    {adminPrincipal?.adminId ?? 'nimbus_admin'}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">Role</span>
+                  <StatusBadge label={adminPrincipal?.role ?? 'ADMIN'} tone="emerald" />
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">Session issued</span>
+                  <span className="font-mono text-slate-200">
+                    {formatTimestamp(adminPrincipal?.issuedAtMs)}
+                  </span>
+                </div>
+                <div className="flex items-center justify-between gap-3">
+                  <span className="text-slate-400">Session expires</span>
+                  <span className="font-mono text-slate-200">
+                    {formatTimestamp(adminPrincipal?.expiresAtMs)}
+                    {adminPrincipal ? ` (${formatRemainingExpiry(adminPrincipal.expiresAtMs)})` : ''}
+                  </span>
+                </div>
+              </div>
+
+              <div className="mt-5 rounded-2xl border border-amber-400/25 bg-amber-500/8 p-4 text-xs leading-relaxed text-amber-100">
+                <div className="flex items-start gap-2.5">
+                  <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
+                  <p>
+                    Always sign out when stepping away from a shared auditorium or projector laptop.
+                    Changing your password also immediately invalidates every active administrator
+                    session across all browsers.
+                  </p>
+                </div>
+              </div>
+
+              <div className="mt-5">
+                <Button
+                  type="button"
+                  variant="secondary"
+                  onClick={() => void handleSignOut()}
+                  leftIcon={<LogOut className="h-4 w-4" />}
+                >
+                  Sign Out of Admin Console
+                </Button>
+              </div>
+            </section>
+
+            <section className="surface-panel rounded-3xl p-6">
+              <div className="flex items-start gap-3">
+                <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-2xl border border-cyan-400/25 bg-cyan-500/12 text-cyan-300">
+                  <KeyRound className="h-5 w-5" />
+                </div>
+                <div>
+                  <h2 className="font-display text-lg font-bold text-white">
+                    Change Administrator Password
+                  </h2>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-400">
+                    Update the password directly from this console without terminal commands. After
+                    updating, you will be redirected to sign in again.
+                  </p>
+                </div>
+              </div>
+
+              <form onSubmit={(e) => void handleChangePassword(e)} className="mt-5 space-y-4">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label
+                      htmlFor="current-password-input"
+                      className="text-xs font-medium text-slate-300"
+                    >
+                      Current password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowCurrentPassword((v) => !v)}
+                      aria-label={showCurrentPassword ? 'Hide current password' : 'Show current password'}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                    >
+                      {showCurrentPassword ? (
+                        <EyeOff className="h-3 w-3" />
+                      ) : (
+                        <Eye className="h-3 w-3" />
+                      )}
+                      {showCurrentPassword ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                  <input
+                    id="current-password-input"
+                    name="currentPassword"
+                    type={showCurrentPassword ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    value={currentPassword}
+                    onChange={(e) => setCurrentPassword(e.target.value)}
+                    required
+                    maxLength={128}
+                    placeholder="Enter your current password"
+                    className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                  />
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label
+                      htmlFor="new-password-input"
+                      className="text-xs font-medium text-slate-300"
+                    >
+                      New password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowNewPassword((v) => !v)}
+                      aria-label={showNewPassword ? 'Hide new password' : 'Show new password'}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                    >
+                      {showNewPassword ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                      {showNewPassword ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                  <input
+                    id="new-password-input"
+                    name="newPassword"
+                    type={showNewPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={newPassword}
+                    onChange={(e) => setNewPassword(e.target.value)}
+                    required
+                    minLength={12}
+                    maxLength={128}
+                    placeholder="Minimum 12 characters"
+                    className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                  />
+                  <p className="mt-1.5 text-[11px] text-slate-400">
+                    Use at least 12 characters with a mix of at least two character types (letters,
+                    numbers, or symbols).
+                  </p>
+                </div>
+
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label
+                      htmlFor="confirm-password-input"
+                      className="text-xs font-medium text-slate-300"
+                    >
+                      Confirm new password
+                    </label>
+                    <button
+                      type="button"
+                      onClick={() => setShowConfirmPassword((v) => !v)}
+                      aria-label={showConfirmPassword ? 'Hide confirm password' : 'Show confirm password'}
+                      className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                    >
+                      {showConfirmPassword ? (
+                        <EyeOff className="h-3 w-3" />
+                      ) : (
+                        <Eye className="h-3 w-3" />
+                      )}
+                      {showConfirmPassword ? 'Hide' : 'Show'}
+                    </button>
+                  </div>
+                  <input
+                    id="confirm-password-input"
+                    name="confirmPassword"
+                    type={showConfirmPassword ? 'text' : 'password'}
+                    autoComplete="new-password"
+                    value={confirmPassword}
+                    onChange={(e) => setConfirmPassword(e.target.value)}
+                    required
+                    minLength={12}
+                    maxLength={128}
+                    placeholder="Re-enter your new password"
+                    className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                  />
+                </div>
+
+                {passwordChangeError && (
+                  <div
+                    role="alert"
+                    className="flex items-start gap-2.5 rounded-2xl border border-rose-500/35 bg-rose-500/10 p-3.5 text-xs text-rose-100"
+                  >
+                    <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+                    <span>{passwordChangeError}</span>
+                  </div>
+                )}
+
+                <div className="pt-1">
+                  <Button
+                    type="submit"
+                    size="md"
+                    loading={changingPassword}
+                    leftIcon={<Lock className="h-4 w-4" />}
+                  >
+                    Change Password
+                  </Button>
+                </div>
+              </form>
+            </section>
           </div>
         )}
       </div>

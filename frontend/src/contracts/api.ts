@@ -221,8 +221,49 @@ export interface AdminSessionResponse {
     readonly role: 'ADMIN';
     readonly issuedAtMs: number | null;
     readonly expiresAtMs: number;
-    readonly jti: string | null;
+    readonly sessionId: string | null;
   };
+}
+
+export const AdminLoginRequestSchema = z
+  .object({
+    password: z.string().min(1, 'Administrator password is required').max(128),
+  })
+  .strict();
+export type AdminLoginRequest = z.infer<typeof AdminLoginRequestSchema>;
+
+export const AdminChangePasswordRequestSchema = z
+  .object({
+    currentPassword: z.string().min(1, 'Current password is required').max(128),
+    newPassword: z
+      .string()
+      .min(12, 'New password must be at least 12 characters long')
+      .max(128, 'New password must be at most 128 characters long'),
+    confirmPassword: z.string().min(1, 'Please confirm the new password').max(128),
+  })
+  .strict()
+  .superRefine((data, ctx) => {
+    if (data.newPassword !== data.confirmPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['confirmPassword'],
+        message: 'New password and confirmation do not match',
+      });
+    }
+    if (data.newPassword === data.currentPassword) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ['newPassword'],
+        message: 'New password must be different from the current password',
+      });
+    }
+  });
+export type AdminChangePasswordRequest = z.infer<typeof AdminChangePasswordRequestSchema>;
+
+export interface AdminChangePasswordResponse {
+  readonly ok: boolean;
+  readonly passwordChanged: boolean;
+  readonly sessionsInvalidated: boolean;
 }
 
 export interface MatchRosterStatusResponse {
@@ -345,14 +386,6 @@ export interface EngineSnapshotView {
   readonly serverNowMs: number;
 }
 
-/**
- * Adapter placeholders for future backend endpoints not yet present in `worker-entry.ts`.
- * No backend routes are invented or assumed here.
- */
-export interface AdminTokenSession {
-  readonly bearerToken: string;
-  readonly adminIdLabel?: string;
-}
 
 export interface LocalQuestionPack {
   readonly packId: string;

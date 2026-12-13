@@ -1,20 +1,8 @@
-import { env, reset, SELF } from 'cloudflare:test';
+import { env, reset, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { signAdminToken } from '../src/auth/admin-auth';
+import type { GameCoordinator } from '../src/durable-objects/game-coordinator';
 import { WS_PROTOCOL_VERSION } from '../src/protocol/ws-protocol';
-
-async function adminHeaders(adminId = 'admin_qb_01'): Promise<HeadersInit> {
-  const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
-  const token = await signAdminToken({
-    adminId,
-    secret,
-    expiresAtMs: Date.now() + 180_000,
-  });
-  return {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
+import { adminHeaders, getTestBootstrapPassword, loginAdminSession } from './test-admin-auth';
 
 async function connectWsAuth(
   matchId: string,
@@ -365,44 +353,111 @@ describe('QuestionBank DO, Exact-Match Questions, Scoring Profiles, Winners-Only
     expect(retryRes.status).toBe(200);
   });
 
-  it('verifies admin login cookie session, identity endpoint (/api/admin/me), and token revocation on logout', async () => {
-    const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
-    const token = await signAdminToken({
-      adminId: 'nimbus_operator',
-      secret,
-      expiresAtMs: Date.now() + 600_000,
-    });
+  it('authenticates single administrator via password, enforces PBKDF2 storage, blocks unauthenticated/registration routes, and handles session expiry & logout', async () => {
+    const bootstrapPassword = getTestBootstrapPassword();
 
-    const loginRes = await SELF.fetch('http://localhost/api/admin/login', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
+    // 1. Public health check remains accessible without admin authentication
+    const healthRes = await SELF.fetch('http://localhost/health');
+    expect(healthRes.status).toBe(200);
+
+    // 2. Unauthenticated requests to protected admin routes are rejected with 401
+    for (const req of [
+      SELF.fetch('http://localhost/api/admin/me'),
+      SELF.fetch('http://localhost/api/matches'),
+      SELF.fetch('http://localhost/api/question-packs'),
+      SELF.fetch('http://localhost/api/admin/change-password', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          currentPassword: bootstrapPassword,
+          newPassword: 'UpdatedPassword!2026',
+          confirmPassword: 'UpdatedPassword!2026',
+        }),
+      }),
+    ]) {
+      const res = await req;
+      expect(res.status).toBe(401);
+    }
+
+    // 3. No registration / signup / token-minting endpoints exist
+    for (const path of ['/api/admin/tokens', '/api/admin/register', '/api/admin/signup']) {
+      const res = await SELF.fetch(`http://localhost${path}`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({}),
+      });
+      expect(res.status).toBe(404);
+    }
+
+    // 4. Wrong password is rejected with a generic 401 message (does not reveal bootstrap/account status)
+    const wrongLogin = await loginAdminSession('WrongPassword!9999', {
+      'CF-Connecting-IP': '198.51.100.10',
+    });
+    expect(wrongLogin.response.status).toBe(401);
+    const wrongJson = (await wrongLogin.response.json()) as {
+      error: { code: string; message: string };
+    };
+    expect(wrongJson.error.code).toBe('UNAUTHORIZED');
+    expect(wrongJson.error.message.toLowerCase()).not.toContain('bootstrap');
+
+    // 5. Successful login initializes salted PBKDF2-SHA256 hash in SQLite and sets HttpOnly cookie
+    const { response: loginRes, cookiePair } = await loginAdminSession(bootstrapPassword, {
+      'CF-Connecting-IP': '198.51.100.11',
     });
     expect(loginRes.status).toBe(200);
-    const loginBody = (await loginRes.json()) as {
+    const rawLoginBody = await loginRes.text();
+    expect(rawLoginBody).not.toContain(bootstrapPassword);
+    expect(rawLoginBody).not.toContain('pbkdf2_sha256');
+    const loginBody = JSON.parse(rawLoginBody) as {
       authenticated: boolean;
-      admin: { adminId: string; role: string; jti: string | null };
+      admin: { adminId: string; role: string; sessionId: string; expiresAtMs: number; issuedAtMs: number };
     };
     expect(loginBody.authenticated).toBe(true);
-    expect(loginBody.admin.adminId).toBe('nimbus_operator');
+    expect(loginBody.admin.adminId).toBe('nimbus_admin');
     expect(loginBody.admin.role).toBe('ADMIN');
-    expect(loginBody.admin.jti).toBeTruthy();
+    expect(loginBody.admin.sessionId).toBeTruthy();
+    expect(loginBody.admin.expiresAtMs - loginBody.admin.issuedAtMs).toBe(8 * 60 * 60 * 1000);
 
     const setCookie = loginRes.headers.get('Set-Cookie') ?? '';
     expect(setCookie).toContain('nimbus_admin_session=');
     expect(setCookie).toContain('HttpOnly');
-    const cookiePair = setCookie.split(';')[0];
+    expect(setCookie).toContain('Max-Age=28800');
 
-    // Cookie authentication survives simulated browser refresh without Bearer header
+    // 6. Inspect GameCoordinator SQLite directly: PBKDF2 salted hash stored, plaintext never stored, and single-admin CHECK(id = 1) enforced
+    const coordStub = env.GAME_COORDINATOR.getByName('global');
+    await runInDurableObject(coordStub, async (_instance: GameCoordinator, state) => {
+      const credRows = state.storage.sql
+        .exec('SELECT id, admin_id, password_hash, password_version FROM admin_credentials')
+        .toArray() as Array<{
+          id: number;
+          admin_id: string;
+          password_hash: string;
+          password_version: number;
+        }>;
+      expect(credRows).toHaveLength(1);
+      expect(credRows[0].id).toBe(1);
+      expect(credRows[0].password_hash).toMatch(/^pbkdf2_sha256\$100000\$/);
+      expect(credRows[0].password_hash).not.toContain(bootstrapPassword);
+
+      // Attempting to insert a second administrator row violates CHECK (id = 1)
+      expect(() =>
+        state.storage.sql.exec(
+          `INSERT INTO admin_credentials (id, admin_id, password_hash, password_version, initialized_at_ms, updated_at_ms)
+           VALUES (2, 'second_admin', 'pbkdf2_sha256$100000$aa$bb', 1, 1, 1)`,
+        ),
+      ).toThrow();
+    });
+
+    // 7. Cookie authenticates /api/admin/me cleanly
     const meRes = await SELF.fetch('http://localhost/api/admin/me', {
       headers: { Cookie: cookiePair },
     });
     expect(meRes.status).toBe(200);
     expect((await meRes.json()) as { admin: { adminId: string } }).toMatchObject({
-      admin: { adminId: 'nimbus_operator' },
+      admin: { adminId: 'nimbus_admin' },
     });
 
-    // Logout revokes the token jti on the server and clears cookie
+    // 8. Logout revokes session server-side, clears cookie, and rejects replay
     const logoutRes = await SELF.fetch('http://localhost/api/admin/logout', {
       method: 'POST',
       headers: { Cookie: cookiePair },
@@ -410,28 +465,151 @@ describe('QuestionBank DO, Exact-Match Questions, Scoring Profiles, Winners-Only
     expect(logoutRes.status).toBe(200);
     expect(logoutRes.headers.get('Set-Cookie')).toContain('Max-Age=0');
 
-    // Old Bearer token AND old Cookie are both immediately rejected
-    const replayCookie = await SELF.fetch('http://localhost/api/admin/me', {
+    const replayAfterLogout = await SELF.fetch('http://localhost/api/admin/me', {
       headers: { Cookie: cookiePair },
     });
-    expect(replayCookie.status).toBe(401);
+    expect(replayAfterLogout.status).toBe(401);
 
-    const replayBearer = await SELF.fetch('http://localhost/api/matches', {
-      headers: { Authorization: `Bearer ${token}` },
+    // 9. Session expiration invalidates cookie server-side
+    const { response: login2, cookiePair: cookie2 } = await loginAdminSession(bootstrapPassword, {
+      'CF-Connecting-IP': '198.51.100.12',
     });
-    expect(replayBearer.status).toBe(401);
+    expect(login2.status).toBe(200);
+    const login2Json = (await login2.json()) as { admin: { sessionId: string } };
+    await runInDurableObject(coordStub, async (_instance: GameCoordinator, state) => {
+      state.storage.sql.exec(
+        'UPDATE admin_sessions SET expires_at_ms = ? WHERE session_id = ?',
+        Date.now() - 1_000,
+        login2Json.admin.sessionId,
+      );
+    });
+    const expiredCheck = await SELF.fetch('http://localhost/api/admin/me', {
+      headers: { Cookie: cookie2 },
+    });
+    expect(expiredCheck.status).toBe(401);
+  });
 
-    // Re-login with revoked token also rejected with 401 TOKEN_REVOKED
-    const reloginRevoked = await SELF.fetch('http://localhost/api/admin/login', {
+  it('enforces persistent login rate limiting, password change policy, full session invalidation, and CORS origin checks', async () => {
+    const bootstrapPassword = getTestBootstrapPassword();
+    const newStrongPassword = 'NimbusRotatedStrong!2026';
+
+    // 1. Open two independent active administrator sessions (simulating two browsers/devices)
+    const sessionA = await loginAdminSession(bootstrapPassword, {
+      'CF-Connecting-IP': '198.51.100.20',
+    });
+    const sessionB = await loginAdminSession(bootstrapPassword, {
+      'CF-Connecting-IP': '198.51.100.21',
+    });
+    expect(sessionA.response.status).toBe(200);
+    expect(sessionB.response.status).toBe(200);
+
+    // 2. Repeated failed attempts from an attacker IP trigger persistent 429 rate limiting after 5 failures
+    for (let attempt = 1; attempt <= 5; attempt += 1) {
+      const bad = await loginAdminSession('IncorrectAttempt!2026', {
+        'CF-Connecting-IP': '203.0.113.77',
+      });
+      expect(bad.response.status).toBe(401);
+    }
+    const sixthBad = await loginAdminSession('IncorrectAttempt!2026', {
+      'CF-Connecting-IP': '203.0.113.77',
+    });
+    expect(sixthBad.response.status).toBe(429);
+    expect(Number(sixthBad.response.headers.get('Retry-After'))).toBeGreaterThan(0);
+
+    // Even a valid password from the locked-out IP is blocked while locked
+    const lockedAttempt = await loginAdminSession(bootstrapPassword, {
+      'CF-Connecting-IP': '203.0.113.77',
+    });
+    expect(lockedAttempt.response.status).toBe(429);
+    expect(Number(lockedAttempt.response.headers.get('Retry-After'))).toBeGreaterThan(0);
+
+    // 3. Password change rejects wrong current password and weak/mismatched new passwords
+    const wrongCurrentRes = await SELF.fetch('http://localhost/api/admin/change-password', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ token }),
+      headers: { Cookie: sessionA.cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currentPassword: 'NotTheCurrentPassword!1',
+        newPassword: newStrongPassword,
+        confirmPassword: newStrongPassword,
+      }),
     });
-    expect(reloginRevoked.status).toBe(401);
+    expect(wrongCurrentRes.status).toBe(401);
+
+    for (const badPayload of [
+      { currentPassword: bootstrapPassword, newPassword: 'short', confirmPassword: 'short' },
+      {
+        currentPassword: bootstrapPassword,
+        newPassword: 'onlylowercasecharacters',
+        confirmPassword: 'onlylowercasecharacters',
+      },
+      {
+        currentPassword: bootstrapPassword,
+        newPassword: newStrongPassword,
+        confirmPassword: 'MismatchPassword!2026',
+      },
+    ]) {
+      const weakRes = await SELF.fetch('http://localhost/api/admin/change-password', {
+        method: 'POST',
+        headers: { Cookie: sessionA.cookiePair, 'Content-Type': 'application/json' },
+        body: JSON.stringify(badPayload),
+      });
+      expect(weakRes.status).toBe(400);
+    }
+
+    // 4. Valid password change succeeds, clears cookie, and invalidates ALL active sessions (A and B)
+    const changeRes = await SELF.fetch('http://localhost/api/admin/change-password', {
+      method: 'POST',
+      headers: { Cookie: sessionA.cookiePair, 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        currentPassword: bootstrapPassword,
+        newPassword: newStrongPassword,
+        confirmPassword: newStrongPassword,
+      }),
+    });
+    expect(changeRes.status).toBe(200);
+    expect(changeRes.headers.get('Set-Cookie')).toContain('Max-Age=0');
+    const changeText = await changeRes.text();
+    expect(changeText).not.toContain(bootstrapPassword);
+    expect(changeText).not.toContain(newStrongPassword);
+
+    expect(
+      (await SELF.fetch('http://localhost/api/admin/me', { headers: { Cookie: sessionA.cookiePair } }))
+        .status,
+    ).toBe(401);
+    expect(
+      (await SELF.fetch('http://localhost/api/admin/me', { headers: { Cookie: sessionB.cookiePair } }))
+        .status,
+    ).toBe(401);
+
+    // 5. Old bootstrap password no longer works; new password works cleanly
+    const oldPasswordLogin = await loginAdminSession(bootstrapPassword, {
+      'CF-Connecting-IP': '198.51.100.30',
+    });
+    expect(oldPasswordLogin.response.status).toBe(401);
+
+    const newPasswordLogin = await loginAdminSession(newStrongPassword, {
+      'CF-Connecting-IP': '198.51.100.31',
+      Origin: 'http://localhost:5173',
+    });
+    expect(newPasswordLogin.response.status).toBe(200);
+    expect(newPasswordLogin.response.headers.get('Access-Control-Allow-Origin')).toBe(
+      'http://localhost:5173',
+    );
+    expect(newPasswordLogin.response.headers.get('Access-Control-Allow-Credentials')).toBe('true');
+
+    // 6. Disallowed Origin is rejected with 403 and no CORS allow header
+    const badOriginRes = await SELF.fetch('http://localhost/api/admin/me', {
+      headers: {
+        Cookie: newPasswordLogin.cookiePair,
+        Origin: 'https://untrusted.example.org',
+      },
+    });
+    expect(badOriginRes.status).toBe(403);
+    expect(badOriginRes.headers.get('Access-Control-Allow-Origin')).toBeNull();
   });
 
   it('enforces private authorized student roster verification without leaking student IDs publicly', async () => {
-    const headers = await adminHeaders('roster_admin');
+    const headers = await adminHeaders();
     const createRes = await SELF.fetch('http://localhost/api/matches', {
       method: 'POST',
       headers,

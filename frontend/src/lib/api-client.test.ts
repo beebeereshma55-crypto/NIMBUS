@@ -11,18 +11,40 @@ test('resolveApiBaseUrl strips trailing slashes and prefers explicit override ov
   assert.equal(resolveApiBaseUrl(undefined, ''), '');
 });
 
-test('NimbusApiClient targets the configured Worker URL with credentials: include and Bearer auth', async () => {
+test('NimbusApiClient targets the configured Worker URL with credentials: include and no Authorization header', async () => {
   const calls: Array<{ url: string; init: RequestInit }> = [];
 
   const mockFetch: typeof fetch = async (input, init = {}) => {
     const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
     calls.push({ url, init });
 
+    if (url.endsWith('/api/admin/login')) {
+      return new Response(
+        JSON.stringify({
+          authenticated: true,
+          admin: {
+            adminId: 'nimbus_admin',
+            role: 'ADMIN',
+            issuedAtMs: 1_750_000_000_000,
+            expiresAtMs: 1_750_028_800_000,
+            sessionId: 'sess_test_1',
+          },
+        }),
+        { status: 200, headers: { 'Content-Type': 'application/json' } },
+      );
+    }
+
     if (url.endsWith('/api/admin/me')) {
       return new Response(
         JSON.stringify({
-          ok: true,
-          admin: { adminId: 'admin_1', role: 'HOST', issuedAtMs: 1_700_000_000_000 },
+          authenticated: true,
+          admin: {
+            adminId: 'nimbus_admin',
+            role: 'ADMIN',
+            issuedAtMs: 1_750_000_000_000,
+            expiresAtMs: 1_750_028_800_000,
+            sessionId: 'sess_test_1',
+          },
         }),
         { status: 200, headers: { 'Content-Type': 'application/json' } },
       );
@@ -36,8 +58,6 @@ test('NimbusApiClient targets the configured Worker URL with credentials: includ
           gameType: 'LIVE_QUIZ',
           mode: 'COMPETITION',
           status: 'LOBBY',
-          participantCount: 12,
-          maxParticipants: 500,
           questionCount: 10,
           resultRevealPolicy: 'AFTER_ADMIN_PUBLISH',
           resultsPublished: false,
@@ -54,25 +74,90 @@ test('NimbusApiClient targets the configured Worker URL with credentials: includ
 
   const client = new NimbusApiClient({
     baseUrl: `${DEPLOYED_WORKER_URL}/`,
-    getAccessToken: () => 'adm_test_token_1234567890',
     fetchImpl: mockFetch,
   });
 
   await client.publicMatchStatus('match_demo');
+  const loginRes = await client.adminLogin('StrongAdminPass!2026');
   await client.adminMe();
 
-  assert.equal(calls.length, 2);
+  assert.equal(calls.length, 3);
+  assert.equal(loginRes.admin.adminId, 'nimbus_admin');
+  assert.equal(loginRes.admin.sessionId, 'sess_test_1');
 
-  // Public request targets deployed Worker without Authorization header
+  // Public request targets deployed Worker with credentials: include
   assert.equal(calls[0].url, `${DEPLOYED_WORKER_URL}/api/matches/match_demo/public-status`);
   assert.equal(calls[0].init.credentials, 'include');
   assert.equal(calls[0].init.cache, 'no-store');
-  const publicHeaders = new Headers(calls[0].init.headers);
-  assert.equal(publicHeaders.get('Authorization'), null);
+  assert.equal(new Headers(calls[0].init.headers).get('Authorization'), null);
 
-  // Authenticated request targets deployed Worker with Bearer token
-  assert.equal(calls[1].url, `${DEPLOYED_WORKER_URL}/api/admin/me`);
+  // Password login sends { password } with credentials: include
+  assert.equal(calls[1].url, `${DEPLOYED_WORKER_URL}/api/admin/login`);
+  assert.equal(calls[1].init.method, 'POST');
   assert.equal(calls[1].init.credentials, 'include');
-  const authHeaders = new Headers(calls[1].init.headers);
-  assert.equal(authHeaders.get('Authorization'), 'Bearer adm_test_token_1234567890');
+  assert.deepEqual(JSON.parse(String(calls[1].init.body)), { password: 'StrongAdminPass!2026' });
+
+  // Authenticated request relies solely on HttpOnly cookie (no Bearer Authorization header)
+  assert.equal(calls[2].url, `${DEPLOYED_WORKER_URL}/api/admin/me`);
+  assert.equal(calls[2].init.credentials, 'include');
+  assert.equal(new Headers(calls[2].init.headers).get('Authorization'), null);
+});
+
+test('NimbusApiClient.changeAdminPassword sends POST /api/admin/change-password and validates input locally', async () => {
+  const calls: Array<{ url: string; init: RequestInit }> = [];
+
+  const mockFetch: typeof fetch = async (input, init = {}) => {
+    const url = typeof input === 'string' ? input : input instanceof URL ? input.toString() : input.url;
+    calls.push({ url, init });
+    return new Response(
+      JSON.stringify({
+        ok: true,
+        passwordChanged: true,
+        sessionsInvalidated: true,
+      }),
+      { status: 200, headers: { 'Content-Type': 'application/json' } },
+    );
+  };
+
+  const client = new NimbusApiClient({
+    baseUrl: DEPLOYED_WORKER_URL,
+    fetchImpl: mockFetch,
+  });
+
+  // Client schema rejects short, mismatched, or unchanged passwords before hitting the network
+  assert.throws(() =>
+    client.changeAdminPassword({
+      currentPassword: 'OldPassword!2026',
+      newPassword: 'short',
+      confirmPassword: 'short',
+    }),
+  );
+  assert.throws(() =>
+    client.changeAdminPassword({
+      currentPassword: 'OldPassword!2026',
+      newPassword: 'NewStrongPassword!2026',
+      confirmPassword: 'DifferentPassword!2026',
+    }),
+  );
+  assert.throws(() =>
+    client.changeAdminPassword({
+      currentPassword: 'SamePassword!2026',
+      newPassword: 'SamePassword!2026',
+      confirmPassword: 'SamePassword!2026',
+    }),
+  );
+  assert.equal(calls.length, 0);
+
+  const result = await client.changeAdminPassword({
+    currentPassword: 'OldPassword!2026',
+    newPassword: 'NewStrongPassword!2026',
+    confirmPassword: 'NewStrongPassword!2026',
+  });
+  assert.equal(result.passwordChanged, true);
+  assert.equal(result.sessionsInvalidated, true);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].url, `${DEPLOYED_WORKER_URL}/api/admin/change-password`);
+  assert.equal(calls[0].init.method, 'POST');
+  assert.equal(calls[0].init.credentials, 'include');
+  assert.equal(new Headers(calls[0].init.headers).get('Authorization'), null);
 });

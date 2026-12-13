@@ -1,6 +1,11 @@
 import assert from 'node:assert/strict';
 import test from 'node:test';
-import { clearAdminToken, getAdminToken, saveAdminToken } from './admin-session';
+import {
+  clearAdminSession,
+  getAdminPrincipal,
+  saveAdminPrincipal,
+  verifyAdminSessionOnce,
+} from './admin-session';
 
 class MemoryStorage implements Storage {
   private readonly store = new Map<string, string>();
@@ -35,36 +40,79 @@ function installFakeWindow() {
   return { sessionStorage, localStorage };
 }
 
-test('admin-session keeps token strictly in memory and never writes to sessionStorage or localStorage', () => {
+test('admin-session keeps principal strictly in memory and never writes to sessionStorage or localStorage', () => {
   const { sessionStorage, localStorage } = installFakeWindow();
-  clearAdminToken();
-  assert.equal(getAdminToken(), null);
+  clearAdminSession();
+  assert.equal(getAdminPrincipal(), null);
 
-  saveAdminToken('  eyJtest.admin.token.example  ');
-  assert.equal(getAdminToken(), 'eyJtest.admin.token.example');
+  saveAdminPrincipal({
+    adminId: 'nimbus_admin',
+    role: 'ADMIN',
+    issuedAtMs: Date.now(),
+    expiresAtMs: Date.now() + 8 * 3_600_000,
+    sessionId: 'sess_example',
+  });
+
+  assert.equal(getAdminPrincipal()?.adminId, 'nimbus_admin');
   assert.equal(sessionStorage.length, 0);
   assert.equal(localStorage.length, 0);
 
-  clearAdminToken();
-  assert.equal(getAdminToken(), null);
+  clearAdminSession();
+  assert.equal(getAdminPrincipal(), null);
 });
 
-test('admin-session scrubs any legacy sessionStorage admin token on save and clear', () => {
-  const { sessionStorage } = installFakeWindow();
+test('admin-session scrubs any legacy sessionStorage or localStorage admin token on save and clear', () => {
+  const { sessionStorage, localStorage } = installFakeWindow();
   sessionStorage.setItem('nimbus.admin-token.v1', 'legacy-persisted-token');
+  localStorage.setItem('nimbus.admin-token.v1', 'legacy-local-token');
 
-  saveAdminToken('fresh-in-memory-token');
+  saveAdminPrincipal({
+    adminId: 'nimbus_admin',
+    role: 'ADMIN',
+    issuedAtMs: Date.now(),
+    expiresAtMs: Date.now() + 3_600_000,
+    sessionId: 'sess_clean',
+  });
   assert.equal(sessionStorage.getItem('nimbus.admin-token.v1'), null);
-  assert.equal(getAdminToken(), 'fresh-in-memory-token');
+  assert.equal(localStorage.getItem('nimbus.admin-token.v1'), null);
 
   sessionStorage.setItem('nimbus.admin-token.v1', 'legacy-again');
-  clearAdminToken();
+  clearAdminSession();
   assert.equal(sessionStorage.getItem('nimbus.admin-token.v1'), null);
-  assert.equal(getAdminToken(), null);
+  assert.equal(getAdminPrincipal(), null);
 });
 
-test('admin-session ignores whitespace-only tokens', () => {
+test('admin-session drops expired principals and deduplicates concurrent verification calls', async () => {
   installFakeWindow();
-  saveAdminToken('   ');
-  assert.equal(getAdminToken(), null);
+  clearAdminSession();
+
+  saveAdminPrincipal({
+    adminId: 'nimbus_admin',
+    role: 'ADMIN',
+    issuedAtMs: Date.now() - 10_000,
+    expiresAtMs: Date.now() - 1_000,
+    sessionId: 'sess_expired',
+  });
+  assert.equal(getAdminPrincipal(), null);
+
+  let fetchCalls = 0;
+  const fetcher = async () => {
+    fetchCalls += 1;
+    return {
+      adminId: 'nimbus_admin',
+      role: 'ADMIN' as const,
+      issuedAtMs: Date.now(),
+      expiresAtMs: Date.now() + 3_600_000,
+      sessionId: 'sess_live',
+    };
+  };
+
+  const [a, b] = await Promise.all([
+    verifyAdminSessionOnce(fetcher),
+    verifyAdminSessionOnce(fetcher),
+  ]);
+  assert.equal(fetchCalls, 1);
+  assert.equal(a.sessionId, 'sess_live');
+  assert.equal(b.sessionId, 'sess_live');
+  clearAdminSession();
 });

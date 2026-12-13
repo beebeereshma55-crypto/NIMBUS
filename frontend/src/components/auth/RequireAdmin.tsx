@@ -2,9 +2,8 @@ import { useEffect, useState, type ReactNode } from 'react';
 import { Navigate, useLocation } from 'react-router-dom';
 import { NimbusApiClient } from '../../lib/api-client';
 import {
-  clearAdminToken,
+  clearAdminSession,
   getAdminPrincipal,
-  getAdminToken,
   saveAdminPrincipal,
   verifyAdminSessionOnce,
 } from '../../lib/admin-session';
@@ -18,7 +17,7 @@ export function RequireAdmin({ children }: { children: ReactNode }) {
 
   useEffect(() => {
     let cancelled = false;
-    const api = new NimbusApiClient({ getAccessToken: () => getAdminToken() });
+    const api = new NimbusApiClient();
     void verifyAdminSessionOnce(() => api.adminMe().then((res) => res.admin))
       .then((principal) => {
         if (!cancelled) {
@@ -27,7 +26,7 @@ export function RequireAdmin({ children }: { children: ReactNode }) {
         }
       })
       .catch(() => {
-        clearAdminToken();
+        clearAdminSession();
         if (!cancelled) setStatus('denied');
       });
 

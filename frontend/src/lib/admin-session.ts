@@ -5,10 +5,9 @@ export interface AdminSessionPrincipal {
   readonly role: 'ADMIN';
   readonly issuedAtMs: number | null;
   readonly expiresAtMs: number;
-  readonly jti: string | null;
+  readonly sessionId: string | null;
 }
 
-let inMemoryAdminToken: string | null = null;
 let inMemoryAdminPrincipal: AdminSessionPrincipal | null = null;
 let lastVerifiedAtMs = 0;
 let inFlightVerifyPromise: Promise<AdminSessionPrincipal> | null = null;
@@ -18,30 +17,22 @@ function scrubLegacySessionStorage(): void {
     if (typeof window !== 'undefined' && window.sessionStorage) {
       window.sessionStorage.removeItem(LEGACY_ADMIN_TOKEN_KEY);
     }
+    if (typeof window !== 'undefined' && window.localStorage) {
+      window.localStorage.removeItem(LEGACY_ADMIN_TOKEN_KEY);
+    }
   } catch {
-    // Storage may be unavailable; in-memory token and server-side validation remain authoritative.
+    // Storage may be unavailable; server-side HttpOnly session cookie remains authoritative.
   }
 }
 
 scrubLegacySessionStorage();
 
 /**
- * Holds the HMAC admin bearer token strictly in JavaScript page memory (never localStorage or
- * sessionStorage). Combined with the Worker's HttpOnly session cookie, protected admin routes
- * can verify identity across reloads without ever exposing tokens to web storage.
+ * Clears cached in-memory administrator session metadata and scrubs any legacy
+ * bearer-token entries from browser storage. Admin credentials and sessions are
+ * never written to localStorage or sessionStorage.
  */
-export function getAdminToken(): string | null {
-  return inMemoryAdminToken;
-}
-
-export function saveAdminToken(token: string): void {
-  const trimmed = token.trim();
-  inMemoryAdminToken = trimmed.length > 0 ? trimmed : null;
-  scrubLegacySessionStorage();
-}
-
-export function clearAdminToken(): void {
-  inMemoryAdminToken = null;
+export function clearAdminSession(): void {
   inMemoryAdminPrincipal = null;
   lastVerifiedAtMs = 0;
   inFlightVerifyPromise = null;
@@ -59,6 +50,7 @@ export function getAdminPrincipal(): AdminSessionPrincipal | null {
 export function saveAdminPrincipal(principal: AdminSessionPrincipal): void {
   inMemoryAdminPrincipal = principal;
   lastVerifiedAtMs = Date.now();
+  scrubLegacySessionStorage();
 }
 
 /**

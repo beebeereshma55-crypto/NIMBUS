@@ -1,21 +1,8 @@
 import { env, reset, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { signAdminToken } from '../src/auth/admin-auth';
 import type { GameCoordinator } from '../src/durable-objects/game-coordinator';
 import type { GameRoom } from '../src/durable-objects/game-room';
-
-async function adminHeaders(adminId = 'admin_01'): Promise<HeadersInit> {
-  const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
-  const token = await signAdminToken({
-    adminId,
-    secret,
-    expiresAtMs: Date.now() + 60_000,
-  });
-  return {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
+import { adminHeaders } from './test-admin-auth';
 
 function makeMatchBody(requestId: string, title = 'Phase 3 Coordinator Test') {
   return {

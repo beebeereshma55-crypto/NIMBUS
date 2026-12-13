@@ -38,9 +38,8 @@ import type {
 import { usePreferences } from '../hooks/usePreferences';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
 import {
-  clearAdminToken,
+  clearAdminSession,
   getAdminPrincipal,
-  getAdminToken,
 } from '../lib/admin-session';
 import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import {
@@ -86,14 +85,11 @@ export function ProjectorPage() {
   const { soundEnabled, toggleSound, reducedMotion, toggleReducedMotion } = usePreferences();
   const adminPrincipal = getAdminPrincipal();
 
-  const api = useMemo(
-    () => new NimbusApiClient({ getAccessToken: () => getAdminToken() }),
-    [],
-  );
+  const api = useMemo(() => new NimbusApiClient(), []);
 
   async function handleSignOut(): Promise<void> {
     await api.adminLogout().catch(() => {});
-    clearAdminToken();
+    clearAdminSession();
     navigate('/admin/login', { replace: true });
   }
 

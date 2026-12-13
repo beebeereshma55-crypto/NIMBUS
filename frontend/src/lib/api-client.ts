@@ -1,5 +1,7 @@
 import { z } from 'zod';
 import type {
+  AdminChangePasswordRequest,
+  AdminChangePasswordResponse,
   AdminMatchResultsResponse,
   AdminSessionResponse,
   ApiErrorEnvelope,
@@ -14,6 +16,8 @@ import type {
   WorkerHealthResponse,
 } from '../contracts/api';
 import {
+  AdminChangePasswordRequestSchema,
+  AdminLoginRequestSchema,
   CreateMatchRequestSchema,
   JoinMatchRequestSchema,
   ReconnectHttpRequestSchema,
@@ -34,7 +38,6 @@ export class ApiClientError extends Error {
 
 export interface ApiClientOptions {
   readonly baseUrl?: string;
-  readonly getAccessToken?: () => string | null | undefined;
   readonly fetchImpl?: typeof fetch;
 }
 
@@ -57,30 +60,21 @@ export function resolveApiBaseUrl(
 
 export class NimbusApiClient {
   private readonly baseUrl: string;
-  private readonly getAccessToken?: ApiClientOptions['getAccessToken'];
   private readonly fetchImpl: typeof fetch;
 
   constructor(options: ApiClientOptions = {}) {
     this.baseUrl = resolveApiBaseUrl(options.baseUrl);
-    this.getAccessToken = options.getAccessToken;
     this.fetchImpl = options.fetchImpl ?? fetch.bind(globalThis);
   }
 
   private async request<T>(
     path: string,
     init: RequestInit = {},
-    authenticated = false,
+    _authenticated = false,
   ): Promise<T> {
     const headers = new Headers(init.headers);
     headers.set('Accept', 'application/json');
     if (init.body !== undefined) headers.set('Content-Type', 'application/json');
-
-    if (authenticated) {
-      const token = this.getAccessToken?.();
-      if (token) {
-        headers.set('Authorization', `Bearer ${token}`);
-      }
-    }
 
     let response: Response;
     try {
@@ -124,15 +118,28 @@ export class NimbusApiClient {
     return this.request('/health');
   }
 
-  adminLogin(token: string): Promise<AdminSessionResponse> {
+  adminLogin(password: string): Promise<AdminSessionResponse> {
+    const body = AdminLoginRequestSchema.parse({ password });
     return this.request('/api/admin/login', {
       method: 'POST',
-      body: JSON.stringify({ token }),
+      body: JSON.stringify(body),
     });
   }
 
   adminMe(): Promise<AdminSessionResponse> {
     return this.request('/api/admin/me', {}, true);
+  }
+
+  changeAdminPassword(input: AdminChangePasswordRequest): Promise<AdminChangePasswordResponse> {
+    const body = AdminChangePasswordRequestSchema.parse(input);
+    return this.request(
+      '/api/admin/change-password',
+      {
+        method: 'POST',
+        body: JSON.stringify(body),
+      },
+      true,
+    );
   }
 
   adminLogout(): Promise<{ readonly ok: boolean; readonly revoked: boolean }> {
