@@ -124,6 +124,7 @@ export interface EngineSnapshotView {
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;
+  readonly allowAnswerChange?: boolean;
   readonly tugState?: TugLiveStateView;
   readonly activeRound: {
     readonly questionIndex: number;

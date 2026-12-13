@@ -1369,17 +1369,19 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       },
       'HOST',
     );
-    this.broadcastMessage(
-      {
-        protocolVersion: WS_PROTOCOL_VERSION,
-        messageId: generateSafeId('msg', 6),
-        matchId: state.match_id,
-        type: 'player.joined',
-        eventSeq,
-        participant: joinedParticipantPlayer!,
-      },
-      'PLAYER',
-    );
+    if (state.game_type === 'TUG_OF_WAR') {
+      this.broadcastMessage(
+        {
+          protocolVersion: WS_PROTOCOL_VERSION,
+          messageId: generateSafeId('msg', 6),
+          matchId: state.match_id,
+          type: 'player.joined',
+          eventSeq,
+          participant: joinedParticipantPlayer!,
+        },
+        'PLAYER',
+      );
+    }
 
     return {
       matchId: state.match_id,
@@ -2945,6 +2947,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
    */
   public async getEngineSnapshot(): Promise<EngineSnapshotView> {
     const state = this.getMatchStateOrThrow();
+    const config = this.getMatchConfig(state);
     const round = this.getActiveRound();
     return {
       matchId: state.match_id,
@@ -2961,6 +2964,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       interruptedReason: state.interrupted_reason,
       matchDeadlineAtMs: state.match_deadline_at_ms,
       matchRemainingMsOnPause: state.match_remaining_ms_on_pause,
+      allowAnswerChange:
+        state.mode === 'CUSTOM' &&
+        state.game_type === 'LIVE_QUIZ' &&
+        config.customConfig.allowAnswerChange,
       ...(state.game_type === 'TUG_OF_WAR' ? { tugState: this.buildTugLiveState(state) } : {}),
       activeRound: round
         ? {
@@ -3695,7 +3702,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         .exec<MatchStateRow>('SELECT * FROM match_state WHERE id = 1')
         .toArray();
       if (stateRows.length > 0) {
-        this.broadcastMessage({
+        const disconnectMsg: ServerWsMessage = {
           protocolVersion: WS_PROTOCOL_VERSION,
           messageId: generateSafeId('msg', 6),
           matchId: stateRows[0].match_id,
@@ -3703,7 +3710,11 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           eventSeq: stateRows[0].event_seq,
           participantId: att.principalId,
           disconnectedAtMs: nowMs,
-        });
+        };
+        this.broadcastMessage(disconnectMsg, 'HOST');
+        if (stateRows[0].game_type === 'TUG_OF_WAR') {
+          this.broadcastMessage(disconnectMsg, 'PLAYER');
+        }
       }
     }
   }

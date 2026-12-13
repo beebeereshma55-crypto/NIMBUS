@@ -168,7 +168,7 @@ export function AdminAccessPage() {
     }
   }, [navigate, returnTo]);
 
-  // Verify existing sessionStorage token on mount
+  // Verify existing in-memory token on mount (preserved across SPA route transitions)
   useEffect(() => {
     const saved = getAdminToken();
     if (!saved) return;
@@ -641,7 +641,7 @@ export function AdminAccessPage() {
 
               <p className="mt-5 text-xs leading-relaxed text-slate-400">
                 Tokens are verified against <code className="font-mono text-slate-300">/api/matches</code>{' '}
-                and held only in this tab&apos;s <code className="font-mono text-slate-300">sessionStorage</code>.
+                and held only in page memory (refreshing or closing this tab signs you out).
               </p>
             </div>
           </div>

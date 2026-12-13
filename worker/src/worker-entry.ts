@@ -74,19 +74,56 @@ function getClientIpKey(request: Request): string {
   return 'anonymous';
 }
 
+function parseAllowedOrigins(env: WorkerEnv): ReadonlySet<string> {
+  const allowedRaw = env.ALLOWED_ORIGINS?.trim() ?? '';
+  return new Set(
+    allowedRaw
+      .split(',')
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0),
+  );
+}
+
+function resolveAllowedCorsOrigin(request: Request, env: WorkerEnv): string | null {
+  const origin = request.headers.get('Origin')?.trim();
+  if (!origin) {
+    return null;
+  }
+  const allowedOrigins = parseAllowedOrigins(env);
+  if (allowedOrigins.size === 0) {
+    return env.NIMBUS_ENV === 'production' ? null : origin;
+  }
+  return allowedOrigins.has(origin) ? origin : null;
+}
+
+function withCorsHeaders(response: Response, request: Request, env: WorkerEnv): Response {
+  if (response.status === 101) {
+    return response;
+  }
+  const allowedOrigin = resolveAllowedCorsOrigin(request, env);
+  if (!allowedOrigin) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  headers.set('Access-Control-Allow-Origin', allowedOrigin);
+  headers.append('Vary', 'Origin');
+  headers.set('Access-Control-Allow-Methods', 'GET, POST, OPTIONS');
+  headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  headers.set('Access-Control-Max-Age', '600');
+  return new Response(response.body, {
+    status: response.status,
+    statusText: response.statusText,
+    headers,
+  });
+}
+
 function validateWebSocketOrigin(request: Request, env: WorkerEnv): void {
   const origin = request.headers.get('Origin')?.trim();
   if (!origin) {
     return;
   }
 
-  const allowedRaw = env.ALLOWED_ORIGINS?.trim() ?? '';
-  const allowedOrigins = new Set(
-    allowedRaw
-      .split(',')
-      .map((s) => s.trim())
-      .filter((s) => s.length > 0),
-  );
+  const allowedOrigins = parseAllowedOrigins(env);
 
   if (allowedOrigins.size === 0) {
     if (env.NIMBUS_ENV === 'production') {
@@ -144,22 +181,20 @@ function mapError(err: unknown): Response {
   return errorResponse('INTERNAL_ERROR', 'Internal server error', 500);
 }
 
-export default {
-  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
-    try {
-      const url = new URL(request.url);
-      const path = url.pathname;
+async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Response> {
+  const url = new URL(request.url);
+  const path = url.pathname;
 
-      if (request.method === 'GET' && path === '/health') {
-        return jsonResponse({
-          ok: true,
-          service: 'nimbus-realtime-worker',
-          environment: env.NIMBUS_ENV ?? 'dev',
-          region: env.AWS_REGION ?? 'ap-southeast-2',
-        });
-      }
+  if (request.method === 'GET' && path === '/health') {
+    return jsonResponse({
+      ok: true,
+      service: 'nimbus-realtime-worker',
+      environment: env.NIMBUS_ENV ?? 'dev',
+      region: env.AWS_REGION ?? 'ap-southeast-2',
+    });
+  }
 
-      const coordinator = getCoordinatorStub(env);
+  const coordinator = getCoordinatorStub(env);
 
       // POST /api/matches -> create match (Admin only)
       if (request.method === 'POST' && path === '/api/matches') {
@@ -229,6 +264,7 @@ export default {
             questionCount: snapshot.questionCount,
             resultsPublished: snapshot.resultsPublished,
             resultRevealPolicy: snapshot.resultRevealPolicy,
+            allowAnswerChange: snapshot.allowAnswerChange ?? false,
           });
         }
 
@@ -318,9 +354,29 @@ export default {
         }
       }
 
-      return errorResponse('NOT_FOUND', 'Route not found', 404);
+  return errorResponse('NOT_FOUND', 'Route not found', 404);
+}
+
+export default {
+  async fetch(request: Request, env: WorkerEnv): Promise<Response> {
+    if (request.method === 'OPTIONS') {
+      const origin = request.headers.get('Origin')?.trim();
+      const allowedOrigin = resolveAllowedCorsOrigin(request, env);
+      if (origin && !allowedOrigin) {
+        return errorResponse(
+          'ORIGIN_NOT_ALLOWED',
+          `Origin "${origin}" is not in ALLOWED_ORIGINS`,
+          403,
+        );
+      }
+      return withCorsHeaders(new Response(null, { status: 204 }), request, env);
+    }
+
+    try {
+      const response = await handleHttpOrWsRoute(request, env);
+      return withCorsHeaders(response, request, env);
     } catch (err) {
-      return mapError(err);
+      return withCorsHeaders(mapError(err), request, env);
     }
   },
 };

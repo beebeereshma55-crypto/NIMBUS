@@ -1,7 +1,7 @@
 import tailwindcss from '@tailwindcss/vite';
 import react from '@vitejs/plugin-react';
 import { defineConfig } from 'vite';
-import { VitePWA } from 'vite-plugin-pwa';
+import { VitePWA } from '@unplugin-pwa/vite';
 
 export default defineConfig({
   plugins: [
@@ -9,7 +9,7 @@ export default defineConfig({
     tailwindcss(),
     VitePWA({
       registerType: 'autoUpdate',
-      includeAssets: ['icons/nimbus-icon.svg', 'icons/nimbus-maskable.svg'],
+      includeManifestIcons: false,
       manifest: {
         id: '/',
         name: 'NIMBUS',
@@ -36,7 +36,7 @@ export default defineConfig({
           },
         ],
       },
-      workbox: {
+      generateSW: {
         // Static shell assets only: never precache or cache API / live match / WebSocket traffic.
         globPatterns: ['**/*.{js,css,html,svg,ico,woff2}'],
         navigateFallback: '/index.html',

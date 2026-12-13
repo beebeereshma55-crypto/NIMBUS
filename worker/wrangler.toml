@@ -31,7 +31,7 @@ AWS_REGION = "ap-southeast-2"
 DYNAMODB_MATCHES_TABLE = "dev-nimbus-matches"
 DYNAMODB_PARTICIPANTS_TABLE = "dev-nimbus-participants"
 DYNAMODB_ANSWERS_TABLE = "dev-nimbus-answers"
-ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
 
 [env.staging]
 name = "nimbus-realtime-worker-staging"
