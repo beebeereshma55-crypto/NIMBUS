@@ -10,6 +10,22 @@ export const SafeIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/);
 export const StudentIdSchema = z
   .string()
   .regex(/^\d{7}$/, 'Student ID must be exactly 7 numeric digits');
+export const RosterStudentIdSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^(\d{7}|[A-Za-z]\d{6})$/,
+    'Student ID must be 7 numeric digits or an authorized 7-character campus ID (e.g., O220321)',
+  );
+
+export const AuthorizedRosterEntrySchema = z.object({
+  studentId: RosterStudentIdSchema,
+  fullName: z.string().trim().min(1).max(80),
+  rollNumber: z.string().trim().max(24).optional(),
+  branch: z.string().trim().max(32).optional(),
+  section: z.string().trim().max(32).optional(),
+});
+export type AuthorizedRosterEntry = z.infer<typeof AuthorizedRosterEntrySchema>;
 
 export const GameTypeSchema = z.enum(['LIVE_QUIZ', 'TUG_OF_WAR']);
 export type GameType = z.infer<typeof GameTypeSchema>;
@@ -135,6 +151,8 @@ export const CreateMatchRequestSchema = z.object({
       officialTimeLimitSec: z.union([z.literal(60), z.literal(120)]).optional(),
       maxParticipants: z.number().int().min(1).max(2_000).optional(),
       questionDistributionMode: z.enum(['SHARED_SET', 'UNIQUE_PER_PLAYER']).optional(),
+      requireRosterVerification: z.boolean().optional(),
+      authorizedRoster: z.array(AuthorizedRosterEntrySchema).max(1_000).optional(),
       customConfig: z
         .object({
           scoringProfile: ScoringProfileSchema.optional(),
@@ -188,6 +206,32 @@ export interface ApiErrorEnvelope {
   };
 }
 
+export interface UniqueAllocationSummary {
+  readonly teamASlotCounts: readonly number[];
+  readonly teamBSlotCounts: readonly number[];
+  readonly remainderRotationOffset: number;
+  readonly balanced: boolean;
+  readonly exactDivisible: boolean;
+}
+
+export interface AdminSessionResponse {
+  readonly authenticated: boolean;
+  readonly admin: {
+    readonly adminId: string;
+    readonly role: 'ADMIN';
+    readonly issuedAtMs: number | null;
+    readonly expiresAtMs: number;
+    readonly jti: string | null;
+  };
+}
+
+export interface MatchRosterStatusResponse {
+  readonly required: boolean;
+  readonly totalAuthorized: number;
+  readonly verifiedCount: number;
+  readonly branches: ReadonlyArray<{ readonly branch: string; readonly count: number; readonly verified: number }>;
+}
+
 export interface PublicMatchStatusResponse {
   readonly matchId: string;
   readonly title: string;
@@ -196,6 +240,8 @@ export interface PublicMatchStatusResponse {
   readonly status: MatchStatus;
   readonly questionCount: number;
   readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+  readonly uniqueAllocationSummary?: UniqueAllocationSummary;
+  readonly rosterVerificationRequired?: boolean;
   readonly resultsPublished: boolean;
   readonly resultRevealPolicy: ResultRevealPolicy;
   /** Optional server-advertised Custom Mode flags (populated only when returned by Worker). */
@@ -281,6 +327,8 @@ export interface EngineSnapshotView {
   readonly currentQuestionIndex: number;
   readonly questionCount: number;
   readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+  readonly uniqueAllocationSummary?: UniqueAllocationSummary;
+  readonly rosterVerificationRequired?: boolean;
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;

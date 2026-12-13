@@ -215,15 +215,35 @@ export function ParticipantEntryView({
                 />
 
                 <Input
-                  label="7-digit Student ID"
-                  placeholder="2100001"
+                  label={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Authorized Student ID'
+                      : '7-digit Student ID'
+                  }
+                  placeholder={
+                    previewMatch?.rosterVerificationRequired ? 'O220321 or 2100001' : '2100001'
+                  }
                   value={studentId}
-                  onChange={(e) => onStudentIdChange(e.target.value.replace(/\D/g, '').slice(0, 7))}
+                  onChange={(e) =>
+                    onStudentIdChange(
+                      previewMatch?.rosterVerificationRequired
+                        ? e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 7)
+                        : e.target.value.replace(/\D/g, '').slice(0, 7),
+                    )
+                  }
                   required
-                  inputMode="numeric"
-                  pattern="\d{7}"
+                  inputMode={previewMatch?.rosterVerificationRequired ? 'text' : 'numeric'}
+                  pattern={
+                    previewMatch?.rosterVerificationRequired
+                      ? '(\\d{7}|[A-Za-z]\\d{6})'
+                      : '\\d{7}'
+                  }
                   maxLength={7}
-                  hint="7 numeric digits · Private to host"
+                  hint={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Authorized IDNO / Student ID (not Roll Number) · Private to host'
+                      : '7 numeric digits · Private to host'
+                  }
                 />
               </div>
 
@@ -527,15 +547,35 @@ export function ParticipantEntryView({
                 />
 
                 <Input
-                  label="7-digit Student ID"
-                  placeholder="2100001"
+                  label={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Authorized Student ID'
+                      : '7-digit Student ID'
+                  }
+                  placeholder={
+                    previewMatch?.rosterVerificationRequired ? 'O220321 or 2100001' : '2100001'
+                  }
                   value={studentId}
-                  onChange={(e) => onStudentIdChange(e.target.value.replace(/\D/g, '').slice(0, 7))}
+                  onChange={(e) =>
+                    onStudentIdChange(
+                      previewMatch?.rosterVerificationRequired
+                        ? e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 7)
+                        : e.target.value.replace(/\D/g, '').slice(0, 7),
+                    )
+                  }
                   required
-                  inputMode="numeric"
-                  pattern="\d{7}"
+                  inputMode={previewMatch?.rosterVerificationRequired ? 'text' : 'numeric'}
+                  pattern={
+                    previewMatch?.rosterVerificationRequired
+                      ? '(\\d{7}|[A-Za-z]\\d{6})'
+                      : '\\d{7}'
+                  }
                   maxLength={7}
-                  hint="Exactly 7 numeric digits. Never shown to other students."
+                  hint={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Authorized IDNO / Student ID (not Roll Number). Never shown publicly.'
+                      : 'Exactly 7 numeric digits. Never shown to other students.'
+                  }
                 />
 
                 {error ? (

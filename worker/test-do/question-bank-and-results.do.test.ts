@@ -364,4 +364,184 @@ describe('QuestionBank DO, Exact-Match Questions, Scoring Profiles, Winners-Only
     });
     expect(retryRes.status).toBe(200);
   });
+
+  it('verifies admin login cookie session, identity endpoint (/api/admin/me), and token revocation on logout', async () => {
+    const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
+    const token = await signAdminToken({
+      adminId: 'nimbus_operator',
+      secret,
+      expiresAtMs: Date.now() + 600_000,
+    });
+
+    const loginRes = await SELF.fetch('http://localhost/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    expect(loginRes.status).toBe(200);
+    const loginBody = (await loginRes.json()) as {
+      authenticated: boolean;
+      admin: { adminId: string; role: string; jti: string | null };
+    };
+    expect(loginBody.authenticated).toBe(true);
+    expect(loginBody.admin.adminId).toBe('nimbus_operator');
+    expect(loginBody.admin.role).toBe('ADMIN');
+    expect(loginBody.admin.jti).toBeTruthy();
+
+    const setCookie = loginRes.headers.get('Set-Cookie') ?? '';
+    expect(setCookie).toContain('nimbus_admin_session=');
+    expect(setCookie).toContain('HttpOnly');
+    const cookiePair = setCookie.split(';')[0];
+
+    // Cookie authentication survives simulated browser refresh without Bearer header
+    const meRes = await SELF.fetch('http://localhost/api/admin/me', {
+      headers: { Cookie: cookiePair },
+    });
+    expect(meRes.status).toBe(200);
+    expect((await meRes.json()) as { admin: { adminId: string } }).toMatchObject({
+      admin: { adminId: 'nimbus_operator' },
+    });
+
+    // Logout revokes the token jti on the server and clears cookie
+    const logoutRes = await SELF.fetch('http://localhost/api/admin/logout', {
+      method: 'POST',
+      headers: { Cookie: cookiePair },
+    });
+    expect(logoutRes.status).toBe(200);
+    expect(logoutRes.headers.get('Set-Cookie')).toContain('Max-Age=0');
+
+    // Old Bearer token AND old Cookie are both immediately rejected
+    const replayCookie = await SELF.fetch('http://localhost/api/admin/me', {
+      headers: { Cookie: cookiePair },
+    });
+    expect(replayCookie.status).toBe(401);
+
+    const replayBearer = await SELF.fetch('http://localhost/api/matches', {
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    expect(replayBearer.status).toBe(401);
+
+    // Re-login with revoked token also rejected with 401 TOKEN_REVOKED
+    const reloginRevoked = await SELF.fetch('http://localhost/api/admin/login', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ token }),
+    });
+    expect(reloginRevoked.status).toBe(401);
+  });
+
+  it('enforces private authorized student roster verification without leaking student IDs publicly', async () => {
+    const headers = await adminHeaders('roster_admin');
+    const createRes = await SELF.fetch('http://localhost/api/matches', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({
+        requestId: 'req_roster_verify_01',
+        title: 'Authorized Roster Verification Quiz',
+        gameType: 'LIVE_QUIZ',
+        mode: 'COMPETITION',
+        resultRevealPolicy: 'IMMEDIATE',
+        config: {
+          officialTimeLimitSec: 60,
+          requireRosterVerification: true,
+          authorizedRoster: [
+            { studentId: 'O229901', fullName: 'TEST STUDENT ONE', rollNumber: '1', branch: 'CS', section: 'Section-1' },
+            { studentId: 'O239902', fullName: 'TEST STUDENT TWO', rollNumber: '2', branch: 'AIML' },
+          ],
+        },
+        questions: [
+          {
+            questionId: 'q_roster_1',
+            orderIndex: 0,
+            prompt: 'Which HTTP code means Forbidden?',
+            options: [
+              { optionId: 'a', label: '401' },
+              { optionId: 'b', label: '403' },
+            ],
+            correctOptionId: 'b',
+            explanation: '403 is Forbidden.',
+            timeLimitSec: 60,
+            basePoints: 500,
+          },
+        ],
+      }),
+    });
+    expect(createRes.status).toBe(201);
+    const { match } = (await createRes.json()) as { match: { matchId: string } };
+    const matchId = match.matchId;
+
+    await SELF.fetch(`http://localhost/api/matches/${matchId}/commands`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ commandId: 'c_r_open', command: 'OPEN_LOBBY' }),
+    });
+
+    // Public status signals verification requirement without leaking any roster entries
+    const pubRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/public-status`);
+    expect(pubRes.status).toBe(200);
+    const pubText = await pubRes.text();
+    expect(pubText).toContain('"rosterVerificationRequired":true');
+    expect(pubText).not.toContain('O229901');
+    expect(pubText).not.toContain('TEST STUDENT ONE');
+
+    // Submitting a class Roll Number ("1") instead of Student ID fails clearly
+    const rollJoin = await SELF.fetch(`http://localhost/api/matches/${matchId}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'TEST STUDENT ONE', studentId: '1' }),
+    });
+    expect(rollJoin.status).toBe(400);
+    expect((await rollJoin.json() as { error: { message: string } }).error.message).toMatch(/Roll Number/i);
+
+    // Unlisted student ID rejected
+    const unknownJoin = await SELF.fetch(`http://localhost/api/matches/${matchId}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Unknown Person', studentId: 'O229999' }),
+    });
+    expect(unknownJoin.status).toBe(403);
+
+    // Name mismatch against authorized ID rejected
+    const wrongNameJoin = await SELF.fetch(`http://localhost/api/matches/${matchId}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Someone Else', studentId: 'O229901' }),
+    });
+    expect(wrongNameJoin.status).toBe(403);
+
+    // Authorized student joins cleanly (case-insensitive campus ID normalization)
+    const validJoin = await SELF.fetch(`http://localhost/api/matches/${matchId}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ displayName: 'Test Student One', studentId: 'o229901' }),
+    });
+    expect(validJoin.status).toBe(201);
+    const validJoined = (await validJoin.json()) as { sessionToken: string };
+
+    // Admin roster-status shows aggregate counts only
+    const rosterStatusRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/roster-status`, {
+      headers,
+    });
+    expect(rosterStatusRes.status).toBe(200);
+    expect(await rosterStatusRes.json()).toMatchObject({
+      required: true,
+      totalAuthorized: 2,
+      verifiedCount: 1,
+    });
+
+    // Personal result identity verification rejects wrong studentId and allows matching studentId
+    const mismatchRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/my-results`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionToken: validJoined.sessionToken, studentId: 'O239902' }),
+    });
+    expect(mismatchRes.status).toBe(403);
+
+    const matchedRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/my-results`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ sessionToken: validJoined.sessionToken, studentId: 'O229901' }),
+    });
+    expect(matchedRes.status).toBe(200);
+  });
 });

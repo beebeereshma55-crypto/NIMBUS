@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomBytes } from 'node:crypto';
 import { readFileSync, existsSync } from 'node:fs';
 import { resolve } from 'node:path';
 
@@ -27,7 +27,8 @@ if (!secret || secret.trim().length < 16) {
   process.exit(1);
 }
 const now = Date.now();
-const payload = { sub: adminId, role: 'ADMIN', iat: now, exp: now + ttlHours * 60 * 60 * 1000 };
+const jti = `jti_${randomBytes(8).toString('hex')}`;
+const payload = { sub: adminId, role: 'ADMIN', iat: now, exp: now + ttlHours * 60 * 60 * 1000, jti };
 const payloadB64 = Buffer.from(JSON.stringify(payload)).toString('base64url');
 const signature = createHmac('sha256', secret.trim()).update(payloadB64).digest('base64url');
 const token = payloadB64 + '.' + signature;

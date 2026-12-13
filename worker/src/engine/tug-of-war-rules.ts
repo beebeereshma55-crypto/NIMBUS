@@ -30,34 +30,192 @@ export type TugTeamId = 'A' | 'B';
 
 export type TugQuestionDistributionMode = 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
 
+export interface TugUniqueSlotSummary {
+  readonly teamASlotCounts: readonly number[];
+  readonly teamBSlotCounts: readonly number[];
+  readonly remainderRotationOffset: number;
+  readonly balanced: boolean;
+  readonly exactDivisible: boolean;
+}
+
+export interface TugUniqueAllocationParticipant {
+  readonly participantId: string;
+  readonly teamId: TugTeamId;
+  readonly joinedAtMs?: number;
+}
+
 /**
- * Unique allocation changes the official PDF rule (every player answers every question).
- * It is therefore only valid when the match is explicitly configured in CUSTOM mode.
+ * Computes balanced per-slot question counts across `slotCount` slots with deterministic
+ * remainder rotation: `floor(N/k)` base questions per slot, and `+1` to `N % k` slots
+ * starting at `rotationOffset % k`.
+ */
+export function computeRotatedSlotQuestionCounts(params: {
+  readonly questionCount: number;
+  readonly slotCount: number;
+  readonly remainderRotationOffset?: number;
+}): number[] {
+  const { questionCount, slotCount } = params;
+  const rawOffset = params.remainderRotationOffset ?? 0;
+  const offset = ((Math.trunc(rawOffset) % slotCount) + slotCount) % slotCount;
+  const base = Math.floor(questionCount / slotCount);
+  const remainder = questionCount % slotCount;
+  const counts = Array.from({ length: slotCount }, () => base);
+  for (let i = 0; i < remainder; i++) {
+    counts[(offset + i) % slotCount] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Unique/Distributed allocation changes the official PDF rule (every player answers every question).
+ * It is therefore only valid in CUSTOM mode and requires at least 1 question per player slot on each team.
  */
 export function validateUniqueAllocationQuestionCount(params: {
   readonly questionCount: number;
-  readonly playerCount: number;
+  readonly teamACount?: number;
+  readonly teamBCount?: number;
+  readonly playerCount?: number;
 }): void {
-  if (!Number.isInteger(params.playerCount) || params.playerCount < 2 || params.playerCount > TUG_MAX_TOTAL_PLAYERS) {
+  const hasTeams = params.teamACount !== undefined || params.teamBCount !== undefined;
+  if (hasTeams) {
+    const teamA = params.teamACount ?? 0;
+    const teamB = params.teamBCount ?? 0;
+    if (
+      !Number.isInteger(teamA) ||
+      !Number.isInteger(teamB) ||
+      teamA < TUG_MIN_TEAM_PLAYERS ||
+      teamA > TUG_MAX_TEAM_PLAYERS ||
+      teamB < TUG_MIN_TEAM_PLAYERS ||
+      teamB > TUG_MAX_TEAM_PLAYERS
+    ) {
+      throw new RuleValidationError(
+        'INVALID_TEAM_COMPOSITION',
+        `Unique allocation requires ${TUG_MIN_TEAM_PLAYERS}–${TUG_MAX_TEAM_PLAYERS} players on each team (got A=${teamA}, B=${teamB})`,
+        409,
+      );
+    }
+    const minRequired = Math.max(teamA, teamB);
+    if (!Number.isInteger(params.questionCount) || params.questionCount < minRequired) {
+      throw new RuleValidationError(
+        'INSUFFICIENT_QUESTIONS',
+        `Unique allocation requires at least ${minRequired} questions so every player on each team receives at least one question (pool=${params.questionCount}, maxTeam=${minRequired})`,
+        409,
+      );
+    }
+    return;
+  }
+
+  const playerCount = params.playerCount ?? 0;
+  if (!Number.isInteger(playerCount) || playerCount < 2 || playerCount > TUG_MAX_TOTAL_PLAYERS) {
     throw new RuleValidationError('INVALID_PLAYER_COUNT', 'Unique allocation requires 2–10 joined players', 409);
   }
-  if (!Number.isInteger(params.questionCount) || params.questionCount < params.playerCount) {
-    throw new RuleValidationError('INSUFFICIENT_QUESTIONS', `Unique allocation requires at least one question per player (players=${params.playerCount}, questions=${params.questionCount})`, 409);
-  }
-  if (params.questionCount % params.playerCount !== 0) {
-    throw new RuleValidationError('QUESTION_COUNT_NOT_DIVISIBLE', `Unique allocation requires the question count (${params.questionCount}) to be an exact multiple of the joined player count (${params.playerCount})`, 409);
+  if (!Number.isInteger(params.questionCount) || params.questionCount < playerCount) {
+    throw new RuleValidationError(
+      'INSUFFICIENT_QUESTIONS',
+      `Unique allocation requires at least one question per player (players=${playerCount}, questions=${params.questionCount})`,
+      409,
+    );
   }
 }
 
 /**
- * Creates a deterministic, disjoint, equal-sized question partition for a locked roster.
- * Every question is assigned exactly once. Each player's assigned subset is independently shuffled.
- * Persist the returned assignments in SQLite before starting the match.
+ * Deterministic, mirrored per-slot unique question allocation for Tug of War.
+ * Both Team A and Team B draw from the SAME selected question pool:
+ * - Pool is deterministically shuffled once for the match.
+ * - Each team independently partitions that full pool across its joined player slots.
+ * - When teams have equal sizes, Team A slot `i` and Team B slot `i` receive the exact same
+ *   mirrored question subset (and independently shuffled delivery order per player).
+ * - When `questionCount % teamSize !== 0`, extra remainder questions are balanced within +/-1
+ *   and rotated deterministically across slots using `remainderRotationOffset`.
+ */
+export function generateMirroredUniqueTugQuestionAllocations(params: {
+  readonly matchId: string;
+  readonly participants: readonly TugUniqueAllocationParticipant[];
+  readonly orderedQuestionIds: readonly string[];
+  readonly remainderRotationOffset?: number;
+}): {
+  readonly allocations: Record<string, string[]>;
+  readonly summary: TugUniqueSlotSummary;
+} {
+  if (new Set(params.participants.map((p) => p.participantId)).size !== params.participants.length) {
+    throw new RuleValidationError('DUPLICATE_PARTICIPANT_ID', 'Participant IDs must be unique for question allocation', 409);
+  }
+  if (new Set(params.orderedQuestionIds).size !== params.orderedQuestionIds.length) {
+    throw new RuleValidationError('DUPLICATE_QUESTION_ID', 'Question IDs must be unique for question allocation', 400);
+  }
+
+  const sortTeam = (teamId: TugTeamId) =>
+    params.participants
+      .filter((p) => p.teamId === teamId)
+      .sort((a, b) => {
+        const tDiff = (a.joinedAtMs ?? 0) - (b.joinedAtMs ?? 0);
+        return tDiff !== 0 ? tDiff : a.participantId.localeCompare(b.participantId);
+      });
+
+  const teamA = sortTeam('A');
+  const teamB = sortTeam('B');
+  validateUniqueAllocationQuestionCount({
+    questionCount: params.orderedQuestionIds.length,
+    teamACount: teamA.length,
+    teamBCount: teamB.length,
+  });
+
+  const pool = [...params.orderedQuestionIds];
+  const nextRand = createMulberry32(fnv1a32(`${params.matchId}#unique-pool`));
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+
+  const rawOffset = params.remainderRotationOffset ?? 0;
+  const allocations: Record<string, string[]> = {};
+
+  const assignTeam = (members: readonly TugUniqueAllocationParticipant[]): number[] => {
+    const counts = computeRotatedSlotQuestionCounts({
+      questionCount: pool.length,
+      slotCount: members.length,
+      remainderRotationOffset: rawOffset,
+    });
+    let cursor = 0;
+    members.forEach((member, slotIdx) => {
+      const count = counts[slotIdx];
+      const subset = pool.slice(cursor, cursor + count);
+      cursor += count;
+      allocations[member.participantId] = generateTugParticipantQuestionOrder({
+        matchId: params.matchId,
+        participantId: member.participantId,
+        orderedQuestionIds: subset,
+      });
+    });
+    return counts;
+  };
+
+  const teamASlotCounts = assignTeam(teamA);
+  const teamBSlotCounts = assignTeam(teamB);
+  const exactDivisible =
+    pool.length % teamA.length === 0 && pool.length % teamB.length === 0;
+
+  return {
+    allocations,
+    summary: {
+      teamASlotCounts,
+      teamBSlotCounts,
+      remainderRotationOffset: Math.max(0, Math.trunc(rawOffset)),
+      balanced: teamA.length === teamB.length,
+      exactDivisible,
+    },
+  };
+}
+
+/**
+ * Legacy helper preserving single-array signature while distributing balanced subsets
+ * with deterministic remainder rotation across sorted participant slots.
  */
 export function generateUniqueTugQuestionAllocations(params: {
   readonly matchId: string;
   readonly participantIds: readonly string[];
   readonly orderedQuestionIds: readonly string[];
+  readonly remainderRotationOffset?: number;
 }): Record<string, string[]> {
   validateUniqueAllocationQuestionCount({
     questionCount: params.orderedQuestionIds.length,
@@ -76,10 +234,17 @@ export function generateUniqueTugQuestionAllocations(params: {
     const j = Math.floor(nextRand() * (i + 1));
     [questions[i], questions[j]] = [questions[j], questions[i]];
   }
-  const perPlayer = questions.length / participants.length;
+  const counts = computeRotatedSlotQuestionCounts({
+    questionCount: questions.length,
+    slotCount: participants.length,
+    remainderRotationOffset: params.remainderRotationOffset,
+  });
   const result: Record<string, string[]> = {};
+  let cursor = 0;
   participants.forEach((participantId, index) => {
-    const assigned = questions.slice(index * perPlayer, (index + 1) * perPlayer);
+    const count = counts[index];
+    const assigned = questions.slice(cursor, cursor + count);
+    cursor += count;
     result[participantId] = generateTugParticipantQuestionOrder({
       matchId: params.matchId,
       participantId,

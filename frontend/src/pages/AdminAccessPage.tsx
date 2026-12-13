@@ -5,8 +5,12 @@ import {
   ArrowLeft,
   BookOpen,
   CheckCircle2,
+  ClipboardPaste,
   Clock3,
   Database,
+  Eye,
+  EyeOff,
+  KeyRound,
   LayoutDashboard,
   Lock,
   LogOut,
@@ -21,10 +25,11 @@ import {
   Swords,
   Trophy,
   Unlock,
+  Upload,
   UserX,
   Users,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { QuestionBankWorkspace } from '../components/admin/QuestionBankWorkspace';
 import { LeaderboardTable } from '../components/arena/LeaderboardTable';
@@ -44,6 +49,7 @@ import type {
   HostCommandName,
   LocalQuestionPack,
   MatchQuestionInput,
+  MatchRosterStatusResponse,
   ResultRevealPolicy,
   ScoringProfile,
 } from '../contracts/api';
@@ -54,7 +60,14 @@ import type {
   ServerWsMessage,
 } from '../contracts/ws';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
-import { clearAdminToken, getAdminToken, saveAdminToken } from '../lib/admin-session';
+import {
+  clearAdminToken,
+  getAdminPrincipal,
+  getAdminToken,
+  saveAdminPrincipal,
+  saveAdminToken,
+  type AdminSessionPrincipal,
+} from '../lib/admin-session';
 import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import {
   buildCreateMatchPayload,
@@ -72,6 +85,10 @@ import {
   readStoredQuestionPacks,
   writeStoredQuestionPacks,
 } from '../lib/question-packs-store';
+import {
+  stageStudentRosterImport,
+  type StagedRosterImportResult,
+} from '../lib/roster';
 import type {
   FatalWsAuthError,
   RealtimeCredential,
@@ -117,12 +134,31 @@ function formatTimestamp(ms: number | null | undefined): string {
   }
 }
 
+function formatRemainingExpiry(expiresAtMs: number): string {
+  const diffMs = Math.max(0, expiresAtMs - Date.now());
+  const totalMin = Math.floor(diffMs / 60_000);
+  if (totalMin < 60) return `${totalMin}m remaining`;
+  const hrs = Math.floor(totalMin / 60);
+  const mins = totalMin % 60;
+  return `${hrs}h ${mins}m remaining`;
+}
+
 export function AdminAccessPage() {
   const navigate = useNavigate();
   const location = useLocation();
-  const returnTo = (location.state as { from?: { pathname?: unknown } } | null)?.from?.pathname;
+  const fromLoc = (location.state as { from?: { pathname?: unknown; search?: unknown } } | null)?.from;
+  const returnTo =
+    typeof fromLoc?.pathname === 'string'
+      ? `${fromLoc.pathname}${typeof fromLoc.search === 'string' ? fromLoc.search : ''}`
+      : undefined;
 
   const [tokenInput, setTokenInput] = useState(() => getAdminToken() ?? '');
+  const [showTokenInput, setShowTokenInput] = useState(false);
+  const [showSetupGuide, setShowSetupGuide] = useState(false);
+  const [checkingSession, setCheckingSession] = useState(true);
+  const [adminPrincipal, setAdminPrincipal] = useState<AdminSessionPrincipal | null>(() =>
+    getAdminPrincipal(),
+  );
   const [api, setApi] = useState<NimbusApiClient | null>(null);
   const [activeTab, setActiveTab] = useState<AdminTab>('overview');
 
@@ -131,6 +167,7 @@ export function AdminAccessPage() {
     null,
   );
   const [selectedMatch, setSelectedMatch] = useState<MatchDetails | null>(null);
+  const [rosterStatus, setRosterStatus] = useState<MatchRosterStatusResponse | null>(null);
   const [archiveOutbox, setArchiveOutbox] = useState<ArchiveOutboxRecord | null | undefined>(
     undefined,
   );
@@ -160,6 +197,10 @@ export function AdminAccessPage() {
   const [allowAnswerChange, setAllowAnswerChange] = useState<boolean>(false);
   const [allowCustomNavigation, setAllowCustomNavigation] = useState<boolean>(false);
   const [wholeQuizTimerSec, setWholeQuizTimerSec] = useState<string>('');
+  const [requireRosterVerification, setRequireRosterVerification] = useState(false);
+  const [stagedRoster, setStagedRoster] = useState<StagedRosterImportResult | null>(null);
+  const [rosterUploadError, setRosterUploadError] = useState('');
+  const rosterFileRef = useRef<HTMLInputElement>(null);
 
   // Live Match state
   const [hostCredential, setHostCredential] = useState<RealtimeCredential | null>(null);
@@ -182,21 +223,30 @@ export function AdminAccessPage() {
   const continueToRequestedPage = useCallback(() => {
     if (typeof returnTo === 'string' && returnTo.startsWith('/') && !returnTo.startsWith('//')) {
       navigate(returnTo, { replace: true });
+      return;
     }
-  }, [navigate, returnTo]);
+    if (location.pathname === '/admin/login') {
+      navigate('/admin', { replace: true });
+    }
+  }, [location.pathname, navigate, returnTo]);
 
-  // Verify existing in-memory token on mount (preserved across SPA route transitions)
+  // Verify active admin session via in-memory Bearer token or HttpOnly session cookie across reloads
   useEffect(() => {
-    const saved = getAdminToken();
-    if (!saved) return;
     let cancelled = false;
-    const candidate = new NimbusApiClient({ getAccessToken: () => saved });
-    void Promise.all([
-      candidate.listMatches<CoordinatorMatchSummary>(),
-      candidate.activeMatch<CoordinatorMatchSummary>().catch(() => ({ activeMatch: null })),
-      candidate.listQuestionPacks().catch(() => ({ packs: [] as LocalQuestionPack[] })),
-    ])
-      .then(([listRes, activeRes, packsRes]) => {
+    const saved = getAdminToken();
+    const candidate = new NimbusApiClient({ getAccessToken: () => saved ?? getAdminToken() });
+    setCheckingSession(true);
+    void candidate
+      .adminMe()
+      .then(async (meRes) => {
+        if (cancelled) return;
+        saveAdminPrincipal(meRes.admin);
+        setAdminPrincipal(meRes.admin);
+        const [listRes, activeRes, packsRes] = await Promise.all([
+          candidate.listMatches<CoordinatorMatchSummary>(),
+          candidate.activeMatch<CoordinatorMatchSummary>().catch(() => ({ activeMatch: null })),
+          candidate.listQuestionPacks().catch(() => ({ packs: [] as LocalQuestionPack[] })),
+        ]);
         if (cancelled) return;
         setApi(candidate);
         setMatches(listRes.matches);
@@ -211,18 +261,25 @@ export function AdminAccessPage() {
           setPacks(merged);
           writeStoredQuestionPacks(merged);
         }
+        if (location.pathname === '/admin/login' || returnTo) {
+          continueToRequestedPage();
+        }
       })
       .catch(() => {
         clearAdminToken();
         if (!cancelled) {
           setApi(null);
+          setAdminPrincipal(null);
           setTokenInput('');
         }
+      })
+      .finally(() => {
+        if (!cancelled) setCheckingSession(false);
       });
     return () => {
       cancelled = true;
     };
-  }, []);
+  }, [continueToRequestedPage, location.pathname, returnTo]);
 
   // Waiting-room elapsed reminder (never auto-starts per AGENTS.md)
   useEffect(() => {
@@ -373,6 +430,7 @@ export function AdminAccessPage() {
         setLiveQuestion(null);
         setLiveDeadlineMs(details.engine.activeRound?.deadlineAtMs ?? null);
         setActiveTab(targetTab);
+        void client.rosterStatus(matchId).then(setRosterStatus).catch(() => setRosterStatus(null));
 
         if (['COMPLETED', 'CANCELLED'].includes(details.engine.status)) {
           setHostCredential(null);
@@ -473,14 +531,36 @@ export function AdminAccessPage() {
     const trimmed = tokenInput.trim();
     const candidate = new NimbusApiClient({ getAccessToken: () => trimmed });
     try {
-      const [listRes, activeRes] = await Promise.all([
+      const loginRes = await candidate.adminLogin(trimmed);
+      saveAdminToken(trimmed);
+      saveAdminPrincipal(loginRes.admin);
+      setAdminPrincipal(loginRes.admin);
+      setApi(candidate);
+      if (returnTo && returnTo.startsWith('/') && !returnTo.startsWith('//')) {
+        navigate(returnTo, { replace: true });
+        return;
+      }
+      if (location.pathname === '/admin/login') {
+        navigate('/admin', { replace: true });
+        return;
+      }
+      const [listRes, activeRes, packsRes] = await Promise.all([
         candidate.listMatches<CoordinatorMatchSummary>(),
         candidate.activeMatch<CoordinatorMatchSummary>().catch(() => ({ activeMatch: null })),
+        candidate.listQuestionPacks().catch(() => ({ packs: [] as LocalQuestionPack[] })),
       ]);
-      saveAdminToken(trimmed);
-      setApi(candidate);
       setMatches(listRes.matches);
       setActiveMatchSummary(activeRes.activeMatch);
+      if (packsRes.packs.length > 0) {
+        const byId = new Map<string, LocalQuestionPack>();
+        for (const p of packsRes.packs) byId.set(p.packId, p);
+        for (const local of readStoredQuestionPacks()) {
+          if (!byId.has(local.packId)) byId.set(local.packId, local);
+        }
+        const merged = [...byId.values()];
+        setPacks(merged);
+        writeStoredQuestionPacks(merged);
+      }
       continueToRequestedPage();
     } catch (err) {
       setError(
@@ -493,18 +573,51 @@ export function AdminAccessPage() {
     }
   }
 
-  function handleSignOut(): void {
+  async function handleSignOut(): Promise<void> {
+    const activeClient = api ?? new NimbusApiClient({ getAccessToken: () => getAdminToken() });
+    await activeClient.adminLogout().catch(() => {});
     clearAdminToken();
     setApi(null);
+    setAdminPrincipal(null);
     setTokenInput('');
     setMatches([]);
     setActiveMatchSummary(null);
     setSelectedMatch(null);
+    setRosterStatus(null);
     setHostCredential(null);
     setParticipants([]);
     setLeaderboard([]);
     setError('');
-    setNotice('');
+    setNotice('Signed out cleanly and revoked active admin session.');
+    navigate('/admin/login', { replace: true });
+  }
+
+  async function handleRosterFileChange(event: ChangeEvent<HTMLInputElement>): Promise<void> {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    setRosterUploadError('');
+    setStagedRoster(null);
+    try {
+      const lower = file.name.toLowerCase();
+      const staged = lower.endsWith('.xlsx')
+        ? await stageStudentRosterImport({
+            fileName: file.name,
+            arrayBuffer: await file.arrayBuffer(),
+          })
+        : await stageStudentRosterImport({
+            fileName: file.name,
+            textContent: await file.text(),
+          });
+      if (staged.validEntries.length === 0) {
+        setRosterUploadError('No valid authorized student records found in the selected roster file.');
+        return;
+      }
+      setStagedRoster(staged);
+      setRequireRosterVerification(true);
+    } catch (err) {
+      setRosterUploadError(err instanceof Error ? err.message : 'Unable to parse roster file.');
+    }
   }
 
   function handleGameTypeChange(nextType: GameType): void {
@@ -550,6 +663,10 @@ export function AdminAccessPage() {
         officialTimeLimitSec,
         maxParticipants,
         questionDistributionMode: gameType === 'TUG_OF_WAR' ? questionDistributionMode : undefined,
+        requireRosterVerification:
+          requireRosterVerification && Boolean(stagedRoster?.validEntries.length),
+        authorizedRoster:
+          requireRosterVerification && stagedRoster ? stagedRoster.validEntries : undefined,
         questions,
         customOptions:
           mode === 'CUSTOM'
@@ -588,14 +705,28 @@ export function AdminAccessPage() {
     setNotice('');
     setPendingConfirm(null);
     try {
-      const latest = await api.matchDetails<MatchDetails>(selectedMatch.engine.matchId);
-      await api.sendHostCommand(selectedMatch.engine.matchId, {
-        commandId: makeSafeId(),
-        command,
-        expectedEventSeq: latest.engine.eventSeq,
-        ...extra,
-      });
-      const updated = await api.matchDetails<MatchDetails>(selectedMatch.engine.matchId);
+      const targetMatchId = selectedMatch.engine.matchId;
+      const submitWithFreshSeq = async () => {
+        const latest = await api.matchDetails<MatchDetails>(targetMatchId);
+        return api.sendHostCommand(targetMatchId, {
+          commandId: makeSafeId(),
+          command,
+          expectedEventSeq: latest.engine.eventSeq,
+          ...extra,
+        });
+      };
+
+      try {
+        await submitWithFreshSeq();
+      } catch (err) {
+        if (err instanceof ApiClientError && err.code === 'INVALID_COMMAND_VERSION') {
+          await submitWithFreshSeq();
+        } else {
+          throw err;
+        }
+      }
+
+      const updated = await api.matchDetails<MatchDetails>(targetMatchId);
       setSelectedMatch(updated);
       await refreshMatches(api);
       if (['END_MATCH', 'PUBLISH_RESULTS', 'RECOVER_MATCH'].includes(command)) {
@@ -665,6 +796,16 @@ export function AdminAccessPage() {
     );
   }, [selectedMatch]);
 
+  if (checkingSession && !api) {
+    return (
+      <AppShell>
+        <div className="mx-auto max-w-md py-16 text-center text-sm text-slate-400">
+          Verifying administrator session…
+        </div>
+      </AppShell>
+    );
+  }
+
   // UNAUTHENTICATED SIGN-IN VIEW
   if (!api) {
     return (
@@ -729,17 +870,67 @@ export function AdminAccessPage() {
                 Enter the HMAC bearer token generated for the NIMBUS Worker operator role.
               </p>
 
-              <form onSubmit={(e) => void handleSignIn(e)} className="mt-7 space-y-5">
-                <Input
-                  label="Admin access token"
-                  type="password"
-                  autoComplete="current-password"
-                  placeholder="Paste your admin bearer token"
-                  value={tokenInput}
-                  onChange={(e) => setTokenInput(e.target.value)}
-                  required
-                  minLength={16}
-                />
+              {returnTo && (
+                <div className="mt-4 rounded-xl border border-cyan-400/30 bg-cyan-500/8 px-3.5 py-2.5 text-xs text-cyan-100">
+                  Authentication required to open <code className="font-mono">{returnTo}</code>.
+                  You will be redirected automatically after verification.
+                </div>
+              )}
+
+              <form onSubmit={(e) => void handleSignIn(e)} className="mt-6 space-y-4">
+                <div>
+                  <div className="mb-1.5 flex items-center justify-between">
+                    <label
+                      htmlFor="admin-token-input"
+                      className="text-xs font-medium text-slate-300"
+                    >
+                      Admin access token
+                    </label>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          void navigator.clipboard?.readText().then((txt) => {
+                            if (txt) setTokenInput(txt.trim());
+                          });
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-cyan-300 hover:text-cyan-200"
+                      >
+                        <ClipboardPaste className="h-3 w-3" />
+                        Paste
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setShowTokenInput((v) => !v)}
+                        aria-label={showTokenInput ? 'Hide token' : 'Show token'}
+                        className="inline-flex items-center gap-1 text-[11px] font-medium text-slate-400 hover:text-slate-200"
+                      >
+                        {showTokenInput ? <EyeOff className="h-3 w-3" /> : <Eye className="h-3 w-3" />}
+                        {showTokenInput ? 'Hide' : 'Show'}
+                      </button>
+                    </div>
+                  </div>
+                  <input
+                    id="admin-token-input"
+                    type={showTokenInput ? 'text' : 'password'}
+                    autoComplete="current-password"
+                    placeholder="Paste your signed admin token"
+                    value={tokenInput}
+                    onChange={(e) => setTokenInput(e.target.value)}
+                    required
+                    minLength={16}
+                    className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 font-mono text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
+                  />
+                </div>
+
+                {notice && (
+                  <div
+                    role="status"
+                    className="rounded-2xl border border-emerald-400/30 bg-emerald-500/10 p-3.5 text-xs text-emerald-100"
+                  >
+                    {notice}
+                  </div>
+                )}
 
                 {error && (
                   <div
@@ -755,9 +946,41 @@ export function AdminAccessPage() {
                 </Button>
               </form>
 
-              <p className="mt-5 text-xs leading-relaxed text-slate-400">
-                Tokens are verified against <code className="font-mono text-slate-300">/api/matches</code>{' '}
-                and held only in page memory (refreshing or closing this tab signs you out).
+              <div className="mt-5 rounded-2xl border border-slate-800 bg-[#070b18] p-3.5">
+                <button
+                  type="button"
+                  onClick={() => setShowSetupGuide((v) => !v)}
+                  className="flex w-full items-center justify-between text-left text-xs font-semibold text-slate-300 hover:text-white"
+                >
+                  <span className="inline-flex items-center gap-2">
+                    <KeyRound className="h-3.5 w-3.5 text-cyan-300" />
+                    How to generate a local admin token safely
+                  </span>
+                  <span className="text-[11px] text-cyan-300">
+                    {showSetupGuide ? 'Hide' : 'Show'}
+                  </span>
+                </button>
+                {showSetupGuide && (
+                  <div className="mt-3 space-y-2 border-t border-slate-800/80 pt-3 text-[11px] leading-relaxed text-slate-400">
+                    <p>
+                      1. Ensure <code className="font-mono text-slate-200">worker/.dev.vars</code>{' '}
+                      contains a private random <code className="font-mono text-slate-200">ADMIN_AUTH_SECRET</code>{' '}
+                      (generated via <code className="font-mono text-slate-200">openssl rand -base64 48</code>).
+                    </p>
+                    <p>
+                      2. Generate a short-lived signed operator token from{' '}
+                      <code className="font-mono text-slate-200">worker/</code>:
+                    </p>
+                    <pre className="overflow-x-auto rounded-lg bg-[#050814] p-2 font-mono text-[11px] text-cyan-200">
+                      npm run admin:token -- nimbus_operator 12
+                    </pre>
+                  </div>
+                )}
+              </div>
+
+              <p className="mt-4 text-xs leading-relaxed text-slate-400">
+                Tokens are verified via <code className="font-mono text-slate-300">/api/admin/login</code>{' '}
+                and stored via HttpOnly session cookie + page memory (never in localStorage or sessionStorage).
               </p>
             </div>
           </div>
@@ -777,7 +1000,19 @@ export function AdminAccessPage() {
               <h1 className="font-display text-2xl font-extrabold tracking-tight text-white sm:text-3xl">
                 Admin Command Center
               </h1>
-              <StatusBadge label="Operator Verified" tone="emerald" />
+              <StatusBadge
+                label={
+                  adminPrincipal
+                    ? `${adminPrincipal.adminId} · ${adminPrincipal.role}`
+                    : 'Operator Verified'
+                }
+                tone="emerald"
+              />
+              {adminPrincipal && (
+                <span className="font-mono text-[11px] text-slate-400 tabular-nums">
+                  {formatRemainingExpiry(adminPrincipal.expiresAtMs)}
+                </span>
+              )}
             </div>
             <p className="mt-1 text-xs text-slate-400">
               Manage Live Quiz & Tug of War matches, question sets, projector display, and archive
@@ -809,7 +1044,7 @@ export function AdminAccessPage() {
             <Button
               variant="ghost"
               size="sm"
-              onClick={handleSignOut}
+              onClick={() => void handleSignOut()}
               leftIcon={<LogOut className="h-3.5 w-3.5" />}
             >
               Sign Out
@@ -1153,7 +1388,8 @@ export function AdminAccessPage() {
                         Unique Allocation · Custom Mode
                       </p>
                       <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                        Splits the question set evenly so each player gets a disjoint subset (requires exact divisibility).
+                        Shares the same question pool across both teams with mirrored per-slot
+                        allocation and rotating remainder balance across matches.
                       </p>
                     </button>
                   </div>
@@ -1544,6 +1780,72 @@ export function AdminAccessPage() {
                 )}
               </div>
 
+              {/* Authorized Student Roster Verification (Optional — CSE / AIML XLSX, CSV, JSON) */}
+              <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-4 space-y-3">
+                <input
+                  ref={rosterFileRef}
+                  type="file"
+                  accept=".xlsx,.csv,.json,application/json,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
+                  className="hidden"
+                  onChange={(e) => void handleRosterFileChange(e)}
+                />
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <label className="flex items-center gap-2 text-xs font-semibold text-white">
+                    <input
+                      type="checkbox"
+                      checked={requireRosterVerification}
+                      onChange={(e) => setRequireRosterVerification(e.target.checked)}
+                      className="h-4 w-4 accent-cyan-400"
+                    />
+                    Require Authorized Student Roster Verification
+                  </label>
+                  <Button
+                    type="button"
+                    size="sm"
+                    variant="secondary"
+                    onClick={() => rosterFileRef.current?.click()}
+                    leftIcon={<Upload className="h-3.5 w-3.5" />}
+                  >
+                    Upload Roster (.xlsx / .csv)
+                  </Button>
+                </div>
+                <p className="text-[11px] leading-relaxed text-slate-400">
+                  Accepts campus roster spreadsheets (<code className="font-mono text-slate-300">CSE-STUDENTS.xlsx</code>{' '}
+                  or <code className="font-mono text-slate-300">AIML-STUDENTS.xlsx</code>). Strictly
+                  maps <code className="font-mono text-slate-300">IDNO / ID Number</code> as{' '}
+                  <code className="font-mono text-slate-300">studentId</code> and keeps{' '}
+                  <code className="font-mono text-slate-300">RNO / Roll Number</code> separate; roster records remain private inside the Worker.
+                </p>
+                {rosterUploadError && (
+                  <p className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
+                    {rosterUploadError}
+                  </p>
+                )}
+                {stagedRoster && (
+                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-100 tabular-nums">
+                    <span>
+                      Loaded <strong>{stagedRoster.validEntries.length}</strong> authorized students
+                      {stagedRoster.duplicateRows.length > 0
+                        ? ` · ${stagedRoster.duplicateRows.length} duplicates skipped`
+                        : ''}
+                      {stagedRoster.invalidRows.length > 0
+                        ? ` · ${stagedRoster.invalidRows.length} invalid rows rejected`
+                        : ''}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setStagedRoster(null);
+                        setRequireRosterVerification(false);
+                      }}
+                      className="text-[11px] font-semibold text-slate-300 hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  </div>
+                )}
+              </div>
+
               <div className="space-y-3 border-t border-slate-800/80 pt-5">
                 {activeMatchSummary && (
                   <p className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3 text-xs text-amber-100">
@@ -1681,34 +1983,57 @@ export function AdminAccessPage() {
                   </div>
 
                   {/* Tug of War Question Distribution & Roster Divisibility Status */}
-                  {selectedMatch.engine.gameType === 'TUG_OF_WAR' && (
-                    <div className="mt-4 rounded-2xl border border-slate-800 bg-[#080d1d] p-4 text-xs">
-                      <p className="font-semibold text-slate-200">
-                        Question distribution:{' '}
-                        {selectedMatch.engine.questionDistributionMode === 'UNIQUE_PER_PLAYER'
-                          ? 'Unique allocation · Custom'
-                          : 'Shared set · Official PDF'}
-                      </p>
-                      {selectedMatch.engine.questionDistributionMode === 'UNIQUE_PER_PLAYER' && (
-                        <p className="mt-1 leading-relaxed text-slate-400 tabular-nums">
-                          Roster: {participants.length} players · Questions:{' '}
-                          {selectedMatch.engine.questionCount} ·{' '}
-                          {participants.length < 2 ? (
-                            'Waiting for at least 2 players (Team A & Team B).'
-                          ) : selectedMatch.engine.questionCount % participants.length === 0 ? (
-                            <span className="font-semibold text-emerald-300">
-                              Exact division ({selectedMatch.engine.questionCount / participants.length}{' '}
-                              per player) — ready to start.
-                            </span>
-                          ) : (
-                            <span className="font-semibold text-rose-300">
-                              Not divisible (remainder{' '}
-                              {selectedMatch.engine.questionCount % participants.length}) — server
-                              will block Start until roster divides evenly.
-                            </span>
-                          )}
+                  {selectedMatch.engine.gameType === 'TUG_OF_WAR' && (() => {
+                    const teamACount = participants.filter((p) => p.teamId === 'A').length;
+                    const teamBCount = participants.filter((p) => p.teamId === 'B').length;
+                    const maxTeamSize = Math.max(teamACount, teamBCount);
+                    const qCount = selectedMatch.engine.questionCount;
+                    const summary = selectedMatch.engine.uniqueAllocationSummary;
+                    return (
+                      <div className="mt-4 rounded-2xl border border-slate-800 bg-[#080d1d] p-4 text-xs">
+                        <p className="font-semibold text-slate-200">
+                          Question distribution:{' '}
+                          {selectedMatch.engine.questionDistributionMode === 'UNIQUE_PER_PLAYER'
+                            ? 'Mirrored Unique Allocation · Custom'
+                            : 'Shared set · Official PDF'}
                         </p>
-                      )}
+                        {selectedMatch.engine.questionDistributionMode === 'UNIQUE_PER_PLAYER' && (
+                          <p className="mt-1 leading-relaxed text-slate-400 tabular-nums">
+                            Team A: {teamACount} · Team B: {teamBCount} · Shared Pool: {qCount} questions ·{' '}
+                            {summary ? (
+                              <span className="font-semibold text-emerald-300">
+                                Mirrored slots active (A:[{summary.teamASlotCounts.join(', ')}] · B:[
+                                {summary.teamBSlotCounts.join(', ')}] · Rotation #{summary.remainderRotationOffset}
+                                {summary.exactDivisible ? ' · Exact split' : ' · Balanced ±1'})
+                              </span>
+                            ) : teamACount < 1 || teamBCount < 1 ? (
+                              'Waiting for at least 1 player on each team (Team A & Team B).'
+                            ) : qCount < maxTeamSize ? (
+                              <span className="font-semibold text-rose-300">
+                                Pool too small ({qCount} questions &lt; max team size {maxTeamSize}) — add questions or reduce team size.
+                              </span>
+                            ) : teamACount === teamBCount && qCount % teamACount === 0 ? (
+                              <span className="font-semibold text-emerald-300">
+                                Exact mirrored split ({qCount / teamACount} per slot on both teams) — ready to start.
+                              </span>
+                            ) : (
+                              <span className="font-semibold text-cyan-300">
+                                Balanced mirrored split ready (remainder rotates deterministically across matches).
+                              </span>
+                            )}
+                          </p>
+                        )}
+                      </div>
+                    );
+                  })()}
+
+                  {rosterStatus?.required && (
+                    <div className="mt-4 rounded-2xl border border-cyan-400/25 bg-cyan-500/8 p-4 text-xs text-cyan-100 tabular-nums">
+                      Authorized Roster Verification Active:{' '}
+                      <strong>{rosterStatus.verifiedCount}</strong> /{' '}
+                      <strong>{rosterStatus.totalAuthorized}</strong> students verified
+                      {rosterStatus.branches.length > 0 &&
+                        ` (${rosterStatus.branches.map((b) => `${b.branch}: ${b.verified}/${b.count}`).join(' · ')})`}
                     </div>
                   )}
 

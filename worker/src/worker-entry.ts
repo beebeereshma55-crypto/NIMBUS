@@ -1,9 +1,16 @@
-import { AdminAuthError, extractBearerToken, verifyAdminToken } from './auth/admin-auth';
+import {
+  ADMIN_SESSION_COOKIE_NAME,
+  AdminAuthError,
+  extractAdminCredential,
+  extractBearerToken,
+  verifyAdminToken,
+  type VerifiedAdminPrincipal,
+} from './auth/admin-auth';
 import { CoordinatorError, GameCoordinator } from './durable-objects/game-coordinator';
 import { GameRoom, GameRoomError } from './durable-objects/game-room';
 import { QuestionBank, QuestionBankError } from './durable-objects/question-bank';
 import type { WorkerEnv } from './env';
-import { SafeIdSchema } from './protocol/http-schemas';
+import { AdminLoginRequestSchema, SafeIdSchema } from './protocol/http-schemas';
 
 export { GameCoordinator, GameRoom, QuestionBank };
 
@@ -107,6 +114,7 @@ function withCorsHeaders(response: Response, request: Request, env: WorkerEnv): 
   }
   const headers = new Headers(response.headers);
   headers.set('Access-Control-Allow-Origin', allowedOrigin);
+  headers.set('Access-Control-Allow-Credentials', 'true');
   headers.append('Vary', 'Origin');
   headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
   headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
@@ -146,12 +154,30 @@ function validateWebSocketOrigin(request: Request, env: WorkerEnv): void {
   }
 }
 
-async function requireAdmin(request: Request, env: WorkerEnv): Promise<string> {
-  const token = extractBearerToken(request);
+async function requireAdminPrincipal(
+  request: Request,
+  env: WorkerEnv,
+  coordinator: DurableObjectStub<GameCoordinator>,
+): Promise<VerifiedAdminPrincipal> {
+  const token = extractAdminCredential(request);
   const principal = await verifyAdminToken({
     token,
     secret: env.ADMIN_AUTH_SECRET,
   });
+  const revoked = await coordinator.isAdminTokenRevoked(principal.tokenKey);
+  if (revoked) {
+    throw new AdminAuthError('UNAUTHORIZED', 'Admin session has been revoked. Sign in again.', 401);
+  }
+  return principal;
+}
+
+async function requireAdmin(
+  request: Request,
+  env: WorkerEnv,
+  coordinator?: DurableObjectStub<GameCoordinator>,
+): Promise<string> {
+  const resolvedCoordinator = coordinator ?? getCoordinatorStub(env);
+  const principal = await requireAdminPrincipal(request, env, resolvedCoordinator);
   return principal.adminId;
 }
 
@@ -212,6 +238,106 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
   }
 
   const coordinator = getCoordinatorStub(env);
+
+      // Admin authentication lifecycle routes
+      if (request.method === 'POST' && path === '/api/admin/login') {
+        const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+        const parsed = AdminLoginRequestSchema.safeParse(body);
+        if (!parsed.success) {
+          return errorResponse('VALIDATION_ERROR', 'Admin token must be at least 16 characters', 400);
+        }
+        const principal = await verifyAdminToken({
+          token: parsed.data.token,
+          secret: env.ADMIN_AUTH_SECRET,
+        });
+        const revoked = await coordinator.isAdminTokenRevoked(principal.tokenKey);
+        if (revoked) {
+          return errorResponse('TOKEN_REVOKED', 'Admin token has been revoked. Issue a new token.', 401);
+        }
+        const maxAgeSec = Math.max(1, Math.floor((principal.expiresAtMs - Date.now()) / 1000));
+        const isHttps = url.protocol === 'https:';
+        const cookieParts = [
+          `${ADMIN_SESSION_COOKIE_NAME}=${encodeURIComponent(parsed.data.token)}`,
+          'HttpOnly',
+          'SameSite=Lax',
+          'Path=/',
+          `Max-Age=${maxAgeSec}`,
+          ...(isHttps ? ['Secure'] : []),
+        ];
+        return Response.json(
+          {
+            authenticated: true,
+            admin: {
+              adminId: principal.adminId,
+              role: principal.role,
+              issuedAtMs: principal.issuedAtMs,
+              expiresAtMs: principal.expiresAtMs,
+              jti: principal.jti,
+            },
+          },
+          {
+            status: 200,
+            headers: {
+              'Cache-Control': 'no-store',
+              'Set-Cookie': cookieParts.join('; '),
+            },
+          },
+        );
+      }
+
+      if (request.method === 'GET' && path === '/api/admin/me') {
+        const principal = await requireAdminPrincipal(request, env, coordinator);
+        return jsonResponse({
+          authenticated: true,
+          admin: {
+            adminId: principal.adminId,
+            role: principal.role,
+            issuedAtMs: principal.issuedAtMs,
+            expiresAtMs: principal.expiresAtMs,
+            jti: principal.jti,
+          },
+        });
+      }
+
+      if (request.method === 'POST' && path === '/api/admin/logout') {
+        const rawToken = extractAdminCredential(request);
+        let revoked = false;
+        if (rawToken) {
+          try {
+            const principal = await verifyAdminToken({
+              token: rawToken,
+              secret: env.ADMIN_AUTH_SECRET,
+            });
+            await coordinator.revokeAdminToken({
+              tokenKey: principal.tokenKey,
+              adminId: principal.adminId,
+              expiresAtMs: principal.expiresAtMs,
+            });
+            revoked = true;
+          } catch {
+            // Even if token is expired or invalid, still clear the session cookie.
+          }
+        }
+        const isHttps = url.protocol === 'https:';
+        const clearCookie = [
+          `${ADMIN_SESSION_COOKIE_NAME}=`,
+          'HttpOnly',
+          'SameSite=Lax',
+          'Path=/',
+          'Max-Age=0',
+          ...(isHttps ? ['Secure'] : []),
+        ].join('; ');
+        return Response.json(
+          { ok: true, revoked },
+          {
+            status: 200,
+            headers: {
+              'Cache-Control': 'no-store',
+              'Set-Cookie': clearCookie,
+            },
+          },
+        );
+      }
 
       // POST /api/matches -> create match (Admin only)
       if (request.method === 'POST' && path === '/api/matches') {
@@ -325,6 +451,10 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
             ...(snapshot.questionDistributionMode
               ? { questionDistributionMode: snapshot.questionDistributionMode }
               : {}),
+            ...(snapshot.uniqueAllocationSummary
+              ? { uniqueAllocationSummary: snapshot.uniqueAllocationSummary }
+              : {}),
+            rosterVerificationRequired: Boolean(snapshot.rosterVerificationRequired),
             resultsPublished: snapshot.resultsPublished,
             resultRevealPolicy: snapshot.resultRevealPolicy,
             allowAnswerChange: snapshot.allowAnswerChange ?? false,
@@ -431,13 +561,24 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
 
         // Admin match results & standings: GET /api/matches/:matchId/results
         if (request.method === 'GET' && subPath === 'results') {
-          await requireAdmin(request, env);
+          await requireAdmin(request, env, coordinator);
           const registered = await coordinator.getMatchStatus(matchId);
           if (!registered) {
             return errorResponse('NOT_FOUND', 'Match not found', 404);
           }
           const results = await getRoomStub(env, matchId).getAdminMatchResults();
           return jsonResponse(results);
+        }
+
+        // Admin roster verification summary: GET /api/matches/:matchId/roster-status
+        if (request.method === 'GET' && subPath === 'roster-status') {
+          await requireAdmin(request, env, coordinator);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const rosterStatus = await getRoomStub(env, matchId).getAdminRosterStatus();
+          return jsonResponse(rosterStatus);
         }
 
         // Student authenticated personal results & question review: POST /api/matches/:matchId/my-results

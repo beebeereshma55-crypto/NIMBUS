@@ -1,16 +1,24 @@
+import { z } from 'zod';
 import type {
   AdminMatchResultsResponse,
+  AdminSessionResponse,
   ApiErrorEnvelope,
   CreateMatchRequest,
   JoinMatchRequest,
   JoinMatchResponse,
   LocalQuestionPack,
+  MatchRosterStatusResponse,
   ParticipantMyResultsResponse,
   PublicMatchStatusResponse,
   ReconnectMatchResponse,
   WorkerHealthResponse,
 } from '../contracts/api';
-import { CreateMatchRequestSchema, JoinMatchRequestSchema, ReconnectHttpRequestSchema } from '../contracts/api';
+import {
+  CreateMatchRequestSchema,
+  JoinMatchRequestSchema,
+  ReconnectHttpRequestSchema,
+  RosterStudentIdSchema,
+} from '../contracts/api';
 
 export class ApiClientError extends Error {
   readonly status: number;
@@ -52,8 +60,9 @@ export class NimbusApiClient {
 
     if (authenticated) {
       const token = this.getAccessToken?.();
-      if (!token) throw new ApiClientError('Admin authorization is required.', 401, 'ADMIN_TOKEN_REQUIRED');
-      headers.set('Authorization', `Bearer ${token}`);
+      if (token) {
+        headers.set('Authorization', `Bearer ${token}`);
+      }
     }
 
     let response: Response;
@@ -98,12 +107,38 @@ export class NimbusApiClient {
     return this.request('/health');
   }
 
+  adminLogin(token: string): Promise<AdminSessionResponse> {
+    return this.request('/api/admin/login', {
+      method: 'POST',
+      body: JSON.stringify({ token }),
+    });
+  }
+
+  adminMe(): Promise<AdminSessionResponse> {
+    return this.request('/api/admin/me', {}, true);
+  }
+
+  adminLogout(): Promise<{ readonly ok: boolean; readonly revoked: boolean }> {
+    return this.request('/api/admin/logout', { method: 'POST' }, true);
+  }
+
   publicMatchStatus(matchId: string): Promise<PublicMatchStatusResponse> {
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/public-status`);
   }
 
-  joinMatch(matchId: string, input: JoinMatchRequest): Promise<JoinMatchResponse> {
-    const body = JoinMatchRequestSchema.parse(input);
+  joinMatch(
+    matchId: string,
+    input: JoinMatchRequest,
+    rosterVerificationRequired = false,
+  ): Promise<JoinMatchResponse> {
+    const schema = rosterVerificationRequired
+      ? z.object({
+          displayName: z.string().trim().min(1).max(48),
+          studentId: RosterStudentIdSchema,
+          teamId: z.enum(['A', 'B']).optional(),
+        })
+      : JoinMatchRequestSchema;
+    const body = schema.parse(input);
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/join`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -187,12 +222,20 @@ export class NimbusApiClient {
 
   myMatchResults(
     matchId: string,
-    tokens: { readonly reconnectToken?: string; readonly sessionToken?: string },
+    tokens: {
+      readonly reconnectToken?: string;
+      readonly sessionToken?: string;
+      readonly studentId?: string;
+    },
   ): Promise<ParticipantMyResultsResponse> {
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/my-results`, {
       method: 'POST',
       body: JSON.stringify(tokens),
     });
+  }
+
+  rosterStatus(matchId: string): Promise<MatchRosterStatusResponse> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/roster-status`, {}, true);
   }
 
   listQuestionPacks(): Promise<{ readonly packs: LocalQuestionPack[] }> {

@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   Crown,
+  LogOut,
   Maximize2,
   Minimize2,
   PauseCircle,
@@ -14,7 +15,7 @@ import {
   VolumeX,
 } from 'lucide-react';
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Link, useSearchParams } from 'react-router-dom';
+import { Link, useNavigate, useSearchParams } from 'react-router-dom';
 import { LeaderboardTable } from '../components/arena/LeaderboardTable';
 import { ProjectorCountdownTimer } from '../components/arena/QuestionCountdown';
 import { QrCodeCard } from '../components/arena/QrCodeCard';
@@ -36,7 +37,11 @@ import type {
 } from '../contracts/ws';
 import { usePreferences } from '../hooks/usePreferences';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
-import { getAdminToken } from '../lib/admin-session';
+import {
+  clearAdminToken,
+  getAdminPrincipal,
+  getAdminToken,
+} from '../lib/admin-session';
 import { NimbusApiClient } from '../lib/api-client';
 import {
   buildJoinLink,
@@ -77,12 +82,20 @@ function mapConnectionState(status: RealtimeStatus, hasError: boolean): Connecti
 
 export function ProjectorPage() {
   const [searchParams, setSearchParams] = useSearchParams();
+  const navigate = useNavigate();
   const { soundEnabled, toggleSound, reducedMotion, toggleReducedMotion } = usePreferences();
+  const adminPrincipal = getAdminPrincipal();
 
   const api = useMemo(
     () => new NimbusApiClient({ getAccessToken: () => getAdminToken() }),
     [],
   );
+
+  async function handleSignOut(): Promise<void> {
+    await api.adminLogout().catch(() => {});
+    clearAdminToken();
+    navigate('/admin/login', { replace: true });
+  }
 
   const [matches, setMatches] = useState<CoordinatorMatchSummary[]>([]);
   const [selectedMatch, setSelectedMatch] = useState<MatchDetails | null>(null);
@@ -412,6 +425,17 @@ export function ProjectorPage() {
             }
           >
             {isFullscreen ? 'Exit Fullscreen' : 'Fullscreen'}
+          </Button>
+          {adminPrincipal && (
+            <StatusBadge label={adminPrincipal.adminId} tone="emerald" />
+          )}
+          <Button
+            size="sm"
+            variant="ghost"
+            onClick={() => void handleSignOut()}
+            leftIcon={<LogOut className="h-3.5 w-3.5" />}
+          >
+            Sign Out
           </Button>
         </div>
       </header>

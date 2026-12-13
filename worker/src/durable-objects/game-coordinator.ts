@@ -69,6 +69,7 @@ function mapRegistryRow(row: RegistryRow): CoordinatorMatchSummary {
  */
 export class GameCoordinator extends DurableObject<WorkerEnv> {
   private readonly sql: SqlStorageLike;
+  private revokedTokensCache: Map<string, number> | null = null;
 
   constructor(ctx: DurableObjectState, env: WorkerEnv) {
     super(ctx, env);
@@ -351,6 +352,66 @@ export class GameCoordinator extends DurableObject<WorkerEnv> {
     });
   }
 
+  private ensureRevokedTokensCache(): Map<string, number> {
+    if (this.revokedTokensCache) {
+      return this.revokedTokensCache;
+    }
+    const nowMs = Date.now();
+    const rows = this.sql
+      .exec<{ token_key: string; expires_at_ms: number }>(
+        'SELECT token_key, expires_at_ms FROM revoked_admin_tokens WHERE expires_at_ms > ?',
+        nowMs,
+      )
+      .toArray();
+    const cache = new Map<string, number>();
+    for (const row of rows) {
+      cache.set(row.token_key, row.expires_at_ms);
+    }
+    this.revokedTokensCache = cache;
+    return cache;
+  }
+
+  /**
+   * Revokes an admin token key (jti or token digest) until its expiry so Logout immediately
+   * invalidates both Bearer header reuse and HttpOnly session cookies.
+   */
+  public async revokeAdminToken(params: {
+    readonly tokenKey: string;
+    readonly adminId: string;
+    readonly expiresAtMs: number;
+  }): Promise<void> {
+    const nowMs = Date.now();
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM revoked_admin_tokens WHERE expires_at_ms <= ?', nowMs);
+      this.sql.exec(
+        `INSERT INTO revoked_admin_tokens (token_key, admin_id, revoked_at_ms, expires_at_ms)
+         VALUES (?, ?, ?, ?)
+         ON CONFLICT(token_key) DO UPDATE SET
+           revoked_at_ms = excluded.revoked_at_ms,
+           expires_at_ms = excluded.expires_at_ms`,
+        params.tokenKey,
+        params.adminId,
+        nowMs,
+        params.expiresAtMs,
+      );
+    });
+    const cache = this.ensureRevokedTokensCache();
+    cache.set(params.tokenKey, params.expiresAtMs);
+  }
+
+  public async isAdminTokenRevoked(tokenKey: string): Promise<boolean> {
+    const cache = this.ensureRevokedTokensCache();
+    const expiresAtMs = cache.get(tokenKey);
+    if (expiresAtMs === undefined) {
+      return false;
+    }
+    if (expiresAtMs <= Date.now()) {
+      cache.delete(tokenKey);
+      return false;
+    }
+    return true;
+  }
+
   /**
    * Routes an authorized host lifecycle command to the target GameRoom and updates registry status.
    */
@@ -366,16 +427,43 @@ export class GameCoordinator extends DurableObject<WorkerEnv> {
 
     const roomNamespace = this.env.GAME_ROOM as unknown as DurableObjectNamespace<GameRoom>;
     const roomStub = roomNamespace.getByName(params.matchId);
+
+    let remainderRotationOffset: number | undefined;
+    if (params.command.command === 'START_MATCH') {
+      const row = this.sql
+        .exec<{ value: number }>(
+          'SELECT value FROM coordinator_counters WHERE name = ?',
+          'tug_unique_rotation_seq',
+        )
+        .toArray();
+      remainderRotationOffset = row.length > 0 ? row[0].value : 0;
+    }
+
     const result = await roomStub.executeHostCommand({
       adminId: params.adminId,
       command: params.command,
+      ...(remainderRotationOffset !== undefined ? { remainderRotationOffset } : {}),
     });
 
     const typedResult = result as {
       readonly status: MatchStatus;
       readonly serverNowMs: number;
       readonly completedAtMs?: number | null;
+      readonly uniqueAllocationApplied?: boolean;
     };
+
+    if (params.command.command === 'START_MATCH' && typedResult.uniqueAllocationApplied) {
+      this.ctx.storage.transactionSync(() => {
+        const nextVal = (remainderRotationOffset ?? 0) + 1;
+        this.sql.exec(
+          `INSERT INTO coordinator_counters (name, value)
+           VALUES ('tug_unique_rotation_seq', ?)
+           ON CONFLICT(name) DO UPDATE SET value = excluded.value`,
+          nextVal,
+        );
+      });
+    }
+
     const isTerminal =
       typedResult.status === 'COMPLETED' || typedResult.status === 'CANCELLED';
 

@@ -5,7 +5,7 @@ import { sha256Canonical } from '../archive/chunking';
 import { classifyAwsError, redactSecretPatterns } from '../archive/errors';
 import type { AnswerRecord, ArchiveMatchInput, QuestionSnapshotItem } from '../archive/types';
 import { verifyAdminToken } from '../auth/admin-auth';
-import { generateSafeId, generateSecureToken, sha256Hex } from '../auth/tokens';
+import { constantTimeEqual, generateSafeId, generateSecureToken, sha256Hex } from '../auth/tokens';
 import { createWorkerDynamoContext } from '../aws/dynamodb-client';
 import {
   evaluateExactMatchAnswer,
@@ -25,13 +25,14 @@ import {
   assertParticipantExpectedQuestion,
   computeTugLiveProgress,
   computeTugOfWarOutcome,
+  generateMirroredUniqueTugQuestionAllocations,
   generateTugParticipantQuestionOrder,
-  generateUniqueTugQuestionAllocations,
   resolveTugOfWarMatchRules,
   scoreTugOfWarAnswer,
   TUG_ROPE_CENTER,
   validateTugTeamJoin,
   validateTugTeamStartReadiness,
+  type TugUniqueSlotSummary,
 } from '../engine/tug-of-war-rules';
 import {
   GAME_ROOM_MIGRATIONS,
@@ -66,6 +67,7 @@ import {
   ParticipantMyResultsRequestSchema,
   ReconnectHttpRequestSchema,
   RevokeSessionRequestSchema,
+  RosterJoinMatchRequestSchema,
 } from '../protocol/http-schemas';
 import {
   MAX_WS_MESSAGE_BYTES,
@@ -228,6 +230,8 @@ interface MatchConfigJson {
   readonly officialTimeLimitSec: OfficialLiveQuizTimerSec | null;
   readonly maxParticipants: number;
   readonly questionDistributionMode: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+  readonly uniqueAllocationSummary?: TugUniqueSlotSummary;
+  readonly requireRosterVerification?: boolean;
   readonly customConfig: CustomQuizRulesConfig;
 }
 
@@ -319,6 +323,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       officialTimeLimitSec: parsed.officialTimeLimitSec ?? null,
       maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
       questionDistributionMode: parsed.questionDistributionMode ?? 'SHARED_SET',
+      ...(parsed.uniqueAllocationSummary
+        ? { uniqueAllocationSummary: parsed.uniqueAllocationSummary }
+        : {}),
+      requireRosterVerification: parsed.requireRosterVerification ?? false,
       customConfig: parsed.customConfig
         ? {
             scoringProfile:
@@ -1166,8 +1174,18 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       officialTimeLimitSec: resolvedOfficialTimeLimitSec,
       maxParticipants: resolvedMaxParticipants,
       questionDistributionMode: params.payload.config?.questionDistributionMode ?? 'SHARED_SET',
+      requireRosterVerification: Boolean(params.payload.config?.requireRosterVerification),
       customConfig: resolvedCustomConfig,
     };
+
+    const authorizedRoster = params.payload.config?.authorizedRoster ?? [];
+    if (config.requireRosterVerification && authorizedRoster.length === 0) {
+      throw new GameRoomError(
+        'ROSTER_REQUIRED',
+        'Authorized student roster entries are required when roster verification is enabled',
+        400,
+      );
+    }
 
     this.ctx.storage.transactionSync(() => {
       const existing = this.sql
@@ -1227,6 +1245,30 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         );
       }
 
+      if (config.requireRosterVerification && authorizedRoster.length > 0) {
+        const seenRosterIds = new Set<string>();
+        for (const entry of authorizedRoster) {
+          const normalizedId = entry.studentId.trim().toUpperCase();
+          if (seenRosterIds.has(normalizedId)) {
+            throw new GameRoomError(
+              'DUPLICATE_ROSTER_STUDENT_ID',
+              `Authorized roster contains duplicate Student ID "${normalizedId}"`,
+              400,
+            );
+          }
+          seenRosterIds.add(normalizedId);
+          this.sql.exec(
+            `INSERT INTO match_roster (student_id, full_name, roll_number, branch, section, verified_participant_id)
+             VALUES (?, ?, ?, ?, ?, NULL)`,
+            normalizedId,
+            entry.fullName.trim(),
+            entry.rollNumber?.trim() || null,
+            entry.branch?.trim() || null,
+            entry.section?.trim() || null,
+          );
+        }
+      }
+
       this.sql.exec(
         'INSERT INTO match_events (seq, event_type, payload_json, created_at_ms) VALUES (1, ?, ?, ?)',
         'match.created',
@@ -1277,17 +1319,33 @@ export class GameRoom extends DurableObject<WorkerEnv> {
   }> {
     this.enforceHttpRateLimit(clientKey, 'join');
 
-    const parsed = JoinMatchRequestSchema.safeParse(rawBody);
+    const preState = this.getMatchStateOrThrow();
+    const preConfig = this.getMatchConfig(preState);
+    const joinSchema = preConfig.requireRosterVerification
+      ? RosterJoinMatchRequestSchema
+      : JoinMatchRequestSchema;
+
+    const parsed = joinSchema.safeParse(rawBody);
     if (!parsed.success) {
       const hasStudentErr = parsed.error.issues.some((i) => i.path.includes('studentId'));
+      const rawId =
+        rawBody && typeof rawBody === 'object' && 'studentId' in rawBody
+          ? String((rawBody as { studentId?: unknown }).studentId ?? '').trim()
+          : '';
+      const rollHint =
+        hasStudentErr && /^\d{1,3}$/.test(rawId)
+          ? ' Use your 7-character Student ID, not your class Roll Number.'
+          : '';
       throw new GameRoomError(
         hasStudentErr ? 'INVALID_STUDENT_ID_FORMAT' : 'VALIDATION_ERROR',
-        parsed.error.issues.map((i) => i.message).join('; '),
+        `${parsed.error.issues.map((i) => i.message).join('; ')}${rollHint}`,
         400,
       );
     }
 
-    const state = this.getMatchStateOrThrow();
+    const normalizedStudentId = parsed.data.studentId.trim().toUpperCase();
+
+    const state = preState;
     if (state.status !== 'LOBBY') {
       throw new GameRoomError(
         state.status === 'CREATED' ? 'REGISTRATION_LOCKED' : 'MATCH_CLOSED',
@@ -1345,14 +1403,72 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       const dupStudent = this.sql
         .exec<{ participant_id: string }>(
           'SELECT participant_id FROM participants WHERE student_id = ?',
-          parsed.data.studentId,
+          normalizedStudentId,
         )
         .toArray();
       if (dupStudent.length > 0) {
         throw new GameRoomError(
           'DUPLICATE_STUDENT_ID',
-          'A participant with this 7-digit studentId is already registered in this match',
+          'A participant with this Student ID is already registered in this match',
           409,
+        );
+      }
+
+      if (config.requireRosterVerification) {
+        const rosterRows = this.sql
+          .exec<{
+            student_id: string;
+            full_name: string;
+            roll_number: string | null;
+            verified_participant_id: string | null;
+          }>(
+            'SELECT student_id, full_name, roll_number, verified_participant_id FROM match_roster WHERE student_id = ?',
+            normalizedStudentId,
+          )
+          .toArray();
+        if (rosterRows.length === 0) {
+          throw new GameRoomError(
+            'ROSTER_NOT_AUTHORIZED',
+            'Student ID was not found on the authorized roster for this competition',
+            403,
+          );
+        }
+        const rosterEntry = rosterRows[0];
+        if (rosterEntry.verified_participant_id) {
+          throw new GameRoomError(
+            'DUPLICATE_STUDENT_ID',
+            'This authorized Student ID has already checked in',
+            409,
+          );
+        }
+        const normInputName = parsed.data.displayName
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const normRosterName = rosterEntry.full_name
+          .trim()
+          .toLowerCase()
+          .replace(/[^a-z0-9\s]/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+        const rosterTokens = new Set(normRosterName.split(' ').filter((t) => t.length >= 2));
+        const inputTokens = normInputName.split(' ').filter((t) => t.length >= 2);
+        const nameMatches =
+          normInputName === normRosterName ||
+          (inputTokens.length > 0 && inputTokens.every((t) => rosterTokens.has(t)));
+        if (!nameMatches) {
+          throw new GameRoomError(
+            'ROSTER_NAME_MISMATCH',
+            'Display name does not match the authorized student roster record for that Student ID',
+            403,
+          );
+        }
+        this.sql.exec(
+          'UPDATE match_roster SET verified_participant_id = ? WHERE student_id = ?',
+          participantId,
+          normalizedStudentId,
         );
       }
 
@@ -1401,7 +1517,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?, 0)`,
         participantId,
         parsed.data.displayName,
-        parsed.data.studentId,
+        normalizedStudentId,
         assignedTeamId,
         nowMs,
         questionOrderJson,
@@ -1710,6 +1826,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
   public async executeHostCommand(params: {
     readonly adminId: string;
     readonly command: HostLifecycleCommandInput;
+    readonly remainderRotationOffset?: number;
   }): Promise<{
     readonly matchId: string;
     readonly status: MatchStatus;
@@ -1718,6 +1835,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     readonly completedAtMs: number | null;
     readonly serverNowMs: number;
     readonly idempotentReplay: boolean;
+    readonly uniqueAllocationApplied?: boolean;
   }> {
     const parsedCmd = HostLifecycleCommandSchema.safeParse(params.command);
     if (!parsedCmd.success) {
@@ -1805,6 +1923,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
 
       let nextQuestionIndex = state.current_question_index;
       let completedAtMs = state.completed_at_ms;
+      let uniqueAllocationApplied = false;
       const questionCount = this.getQuestionCount();
 
       const openRoundAt = (targetIndex: number): void => {
@@ -1908,12 +2027,17 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               .exec<ParticipantRow>('SELECT * FROM participants ORDER BY joined_at_ms ASC')
               .toArray();
             if (config.questionDistributionMode === 'UNIQUE_PER_PLAYER') {
-              let allocations: Record<string, string[]>;
+              let allocationResult: ReturnType<typeof generateMirroredUniqueTugQuestionAllocations>;
               try {
-                allocations = generateUniqueTugQuestionAllocations({
+                allocationResult = generateMirroredUniqueTugQuestionAllocations({
                   matchId: state.match_id,
-                  participantIds: participantsForStart.map((p) => p.participant_id),
+                  participants: participantsForStart.map((p) => ({
+                    participantId: p.participant_id,
+                    teamId: p.team_id === 'B' ? 'B' : 'A',
+                    joinedAtMs: p.joined_at_ms,
+                  })),
                   orderedQuestionIds: allQuestions.map((q) => q.question_id),
+                  remainderRotationOffset: params.remainderRotationOffset ?? 0,
                 });
               } catch (err) {
                 if (err instanceof RuleValidationError) {
@@ -1924,10 +2048,19 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               for (const p of participantsForStart) {
                 this.sql.exec(
                   'UPDATE participants SET question_order_json = ?, current_step_index = 0 WHERE participant_id = ?',
-                  JSON.stringify(allocations[p.participant_id]),
+                  JSON.stringify(allocationResult.allocations[p.participant_id]),
                   p.participant_id,
                 );
               }
+              const nextConfig: MatchConfigJson = {
+                ...config,
+                uniqueAllocationSummary: allocationResult.summary,
+              };
+              this.sql.exec(
+                'UPDATE match_state SET config_json = ? WHERE id = 1',
+                JSON.stringify(nextConfig),
+              );
+              uniqueAllocationApplied = true;
             }
             const totalTimeLimitSec = allQuestions.reduce((sum, q) => sum + q.time_limit_sec, 0);
             const firstQuestion = allQuestions[0];
@@ -2536,6 +2669,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         currentQuestionIndex: updatedState.current_question_index,
         completedAtMs,
         serverNowMs: nowMs,
+        ...(uniqueAllocationApplied ? { uniqueAllocationApplied: true } : {}),
       };
 
       this.sql.exec(
@@ -2561,6 +2695,12 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       await this.rescheduleNextAlarm(nowMs);
     }
 
+    // Deliver player-scoped messages (e.g., Tug initial question.delivered) before match.state
+    // so client WebSockets receive strictly non-decreasing eventSeq numbers.
+    for (const dm of directMessages) {
+      this.sendToPrincipal(dm.role, dm.principalId, dm.message);
+    }
+
     if (result.latestStateForBroadcast) {
       for (const msg of outgoingBroadcasts) {
         this.broadcastServerMessageWithPrivacy(msg, result.latestStateForBroadcast);
@@ -2569,10 +2709,6 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       for (const msg of outgoingBroadcasts) {
         this.broadcastMessage(msg);
       }
-    }
-
-    for (const dm of directMessages) {
-      this.sendToPrincipal(dm.role, dm.principalId, dm.message);
     }
 
     if (shouldFlushLeaderboard) {
@@ -2590,6 +2726,9 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       completedAtMs: result.completedAtMs,
       serverNowMs: result.serverNowMs,
       idempotentReplay: result.idempotentReplay,
+      ...('uniqueAllocationApplied' in result && result.uniqueAllocationApplied
+        ? { uniqueAllocationApplied: true }
+        : {}),
     };
 
     if (shouldFlushOutboxImmediately) {
@@ -3118,7 +3257,15 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       eventSeq: state.event_seq,
       currentQuestionIndex: state.current_question_index,
       questionCount: this.getQuestionCount(),
-      ...(state.game_type === 'TUG_OF_WAR' ? { questionDistributionMode: this.getMatchConfig(state).questionDistributionMode } : {}),
+      ...(state.game_type === 'TUG_OF_WAR'
+        ? {
+            questionDistributionMode: config.questionDistributionMode,
+            ...(config.uniqueAllocationSummary
+              ? { uniqueAllocationSummary: config.uniqueAllocationSummary }
+              : {}),
+          }
+        : {}),
+      rosterVerificationRequired: Boolean(config.requireRosterVerification),
       interruptedReason: state.interrupted_reason,
       matchDeadlineAtMs: state.match_deadline_at_ms,
       matchRemainingMsOnPause: state.match_remaining_ms_on_pause,
@@ -3145,6 +3292,47 @@ export class GameRoom extends DurableObject<WorkerEnv> {
   public async getArchiveOutboxStatus(): Promise<OutboxRow | null> {
     const rows = this.sql.exec<OutboxRow>('SELECT * FROM archive_outbox WHERE id = 1').toArray();
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Admin-only aggregate roster verification summary (never exposed on public routes).
+   */
+  public async getAdminRosterStatus(): Promise<{
+    readonly required: boolean;
+    readonly totalAuthorized: number;
+    readonly verifiedCount: number;
+    readonly branches: ReadonlyArray<{ readonly branch: string; readonly count: number; readonly verified: number }>;
+  }> {
+    const state = this.getMatchStateOrThrow();
+    const config = this.getMatchConfig(state);
+    const rows = this.sql
+      .exec<{
+        branch: string | null;
+        verified_participant_id: string | null;
+      }>('SELECT branch, verified_participant_id FROM match_roster')
+      .toArray();
+    const branchMap = new Map<string, { count: number; verified: number }>();
+    let verifiedCount = 0;
+    for (const r of rows) {
+      const b = r.branch?.trim() || 'Unspecified';
+      const cur = branchMap.get(b) ?? { count: 0, verified: 0 };
+      cur.count += 1;
+      if (r.verified_participant_id) {
+        cur.verified += 1;
+        verifiedCount += 1;
+      }
+      branchMap.set(b, cur);
+    }
+    return {
+      required: Boolean(config.requireRosterVerification),
+      totalAuthorized: rows.length,
+      verifiedCount,
+      branches: [...branchMap.entries()].map(([branch, stats]) => ({
+        branch,
+        count: stats.count,
+        verified: stats.verified,
+      })),
+    };
   }
 
   /**
@@ -3249,6 +3437,16 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       throw new GameRoomError('NOT_FOUND', 'Participant record not found', 404);
     }
     const pRow = pRows[0];
+    if (parsed.data.studentId !== undefined) {
+      const providedId = parsed.data.studentId.trim().toUpperCase();
+      if (!constantTimeEqual(providedId, pRow.student_id.toUpperCase())) {
+        throw new GameRoomError(
+          'STUDENT_IDENTITY_MISMATCH',
+          'Provided Student ID does not match the authenticated participant session',
+          403,
+        );
+      }
+    }
 
     const revealed = this.canRevealScoresToPlayer(state);
     const answersRevealed = this.canRevealAnswersToPlayer(state);
@@ -3799,6 +3997,25 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         serverNowMs: nowMs,
       });
       this.sendWs(ws, this.buildReconnectSnapshot(session.role, session.principal_id, nowMs));
+
+      if (session.role === 'PLAYER') {
+        const playerRows = this.sql
+          .exec<ParticipantRow>('SELECT * FROM participants WHERE participant_id = ?', session.principal_id)
+          .toArray();
+        if (playerRows.length > 0) {
+          this.broadcastMessage(
+            {
+              protocolVersion: WS_PROTOCOL_VERSION,
+              messageId: generateSafeId('msg', 6),
+              matchId: state.match_id,
+              type: 'player.joined',
+              eventSeq: state.event_seq,
+              participant: toPublicParticipant(playerRows[0], true, true),
+            },
+            'HOST',
+          );
+        }
+      }
       return;
     }
 

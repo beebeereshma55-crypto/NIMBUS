@@ -2,6 +2,25 @@ import { z } from 'zod';
 
 export const SafeIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/);
 export const StudentIdSchema = z.string().regex(/^\d{7}$/, 'studentId must be exactly 7 numeric digits');
+export const RosterStudentIdSchema = z
+  .string()
+  .trim()
+  .regex(
+    /^(\d{7}|[A-Za-z]\d{6})$/,
+    'Student ID must be 7 numeric digits or an authorized 7-character campus ID (e.g., O220321)',
+  );
+
+export const AuthorizedRosterEntrySchema = z.object({
+  studentId: RosterStudentIdSchema,
+  fullName: z.string().trim().min(1).max(80),
+  rollNumber: z.string().trim().max(24).optional(),
+  branch: z.string().trim().max(32).optional(),
+  section: z.string().trim().max(32).optional(),
+});
+
+export const AdminLoginRequestSchema = z.object({
+  token: z.string().trim().min(16).max(1024),
+});
 
 export const QuestionTypeSchema = z.enum(['MULTIPLE_CHOICE', 'EXACT_MATCH']);
 export const ScoringProfileSchema = z.enum([
@@ -96,6 +115,8 @@ export const CreateMatchRequestSchema = z.object({
       officialTimeLimitSec: z.union([z.literal(60), z.literal(120)]).optional(),
       maxParticipants: z.number().int().min(1).max(2_000).optional(),
       questionDistributionMode: z.enum(['SHARED_SET', 'UNIQUE_PER_PLAYER']).optional(),
+      requireRosterVerification: z.boolean().optional(),
+      authorizedRoster: z.array(AuthorizedRosterEntrySchema).max(1_000).optional(),
       customConfig: z
         .object({
           scoringProfile: ScoringProfileSchema.optional(),
@@ -116,6 +137,12 @@ export const JoinMatchRequestSchema = z.object({
   teamId: z.enum(['A', 'B']).optional(),
 });
 
+export const RosterJoinMatchRequestSchema = z.object({
+  displayName: z.string().trim().min(1).max(48),
+  studentId: RosterStudentIdSchema,
+  teamId: z.enum(['A', 'B']).optional(),
+});
+
 export const ReconnectHttpRequestSchema = z.object({
   reconnectToken: z.string().min(16).max(256),
 });
@@ -124,6 +151,7 @@ export const ParticipantMyResultsRequestSchema = z
   .object({
     reconnectToken: z.string().min(16).max(256).optional(),
     sessionToken: z.string().min(16).max(256).optional(),
+    studentId: z.string().trim().max(32).optional(),
   })
   .refine((d) => Boolean(d.reconnectToken || d.sessionToken), {
     message: 'reconnectToken or sessionToken is required',

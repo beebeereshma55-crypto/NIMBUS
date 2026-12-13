@@ -23,6 +23,24 @@ export default defineConfig({
         scope: '/',
         icons: [
           {
+            src: '/icons/icon-192.png',
+            sizes: '192x192',
+            type: 'image/png',
+            purpose: 'any',
+          },
+          {
+            src: '/icons/icon-512.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'any',
+          },
+          {
+            src: '/icons/icon-512-maskable.png',
+            sizes: '512x512',
+            type: 'image/png',
+            purpose: 'maskable',
+          },
+          {
             src: '/icons/nimbus-icon.svg',
             sizes: 'any',
             type: 'image/svg+xml',
@@ -38,7 +56,7 @@ export default defineConfig({
       },
       generateSW: {
         // Static shell assets only: never precache or cache API / live match / WebSocket traffic.
-        globPatterns: ['**/*.{js,css,html,svg,ico,woff2}'],
+        globPatterns: ['**/*.{js,css,html,svg,png,ico,woff2}'],
         navigateFallback: '/index.html',
         navigateFallbackDenylist: [/^\/api\//, /^\/health$/],
         cleanupOutdatedCaches: true,

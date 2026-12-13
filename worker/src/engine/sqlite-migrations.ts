@@ -54,6 +54,24 @@ export const COORDINATOR_MIGRATIONS: readonly SqlMigration[] = [
       );`,
     ],
   },
+  {
+    version: 2,
+    description: 'Add admin token revocation list and durable Tug unique allocation rotation counter',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS revoked_admin_tokens (
+        token_key TEXT PRIMARY KEY,
+        admin_id TEXT NOT NULL,
+        revoked_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_revoked_admin_expires
+        ON revoked_admin_tokens (expires_at_ms ASC);`,
+      `CREATE TABLE IF NOT EXISTS coordinator_counters (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      );`,
+    ],
+  },
 ];
 
 /**
@@ -291,6 +309,22 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
       FROM match_state;`,
       `DROP TABLE match_state;`,
       `ALTER TABLE match_state_v6 RENAME TO match_state;`,
+    ],
+  },
+  {
+    version: 7,
+    description: 'Add private match_roster table for authorized CSE/AIML student identity verification',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS match_roster (
+        student_id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        roll_number TEXT,
+        branch TEXT,
+        section TEXT,
+        verified_participant_id TEXT
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_match_roster_verified
+        ON match_roster (verified_participant_id);`,
     ],
   },
 ];

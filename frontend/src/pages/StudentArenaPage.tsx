@@ -628,8 +628,15 @@ export function StudentArenaPage() {
       setError('Enter your display name.');
       return;
     }
-    if (!/^\d{7}$/.test(studentId)) {
-      setError('Student ID must be exactly 7 numeric digits.');
+    const expectsRosterFormat = previewMatch?.rosterVerificationRequired
+      ? /^(\d{7}|[A-Za-z]\d{6})$/
+      : /^\d{7}$/;
+    if (!expectsRosterFormat.test(studentId.trim())) {
+      setError(
+        previewMatch?.rosterVerificationRequired
+          ? 'Enter your 7-character Student ID (e.g., O220321 or 2100001), not your class Roll Number.'
+          : 'Student ID must be exactly 7 numeric digits.',
+      );
       return;
     }
 
@@ -637,6 +644,14 @@ export function StudentArenaPage() {
     try {
       const status = await api.publicMatchStatus(cleanMatchId);
       setPreviewMatch(status);
+      if (!status.rosterVerificationRequired && !/^\d{7}$/.test(studentId.trim())) {
+        throw new Error('Student ID must be exactly 7 numeric digits for this match.');
+      }
+      if (status.rosterVerificationRequired && !/^(\d{7}|[A-Za-z]\d{6})$/.test(studentId.trim())) {
+        throw new Error(
+          'Authorized roster requires a 7-character Student ID (e.g., O220321 or 2100001), not a Roll Number.',
+        );
+      }
       setMatchTitle(status.title);
       setGameType(status.gameType);
       setGameMode(status.mode);
@@ -667,11 +682,15 @@ export function StudentArenaPage() {
         );
       }
 
-      const response = await api.joinMatch(cleanMatchId, {
-        displayName: cleanName,
-        studentId,
-        ...(status.gameType === 'TUG_OF_WAR' ? { teamId } : {}),
-      });
+      const response = await api.joinMatch(
+        cleanMatchId,
+        {
+          displayName: cleanName,
+          studentId: studentId.trim().toUpperCase(),
+          ...(status.gameType === 'TUG_OF_WAR' ? { teamId } : {}),
+        },
+        Boolean(status.rosterVerificationRequired),
+      );
 
       saveStudentSession({
         matchId: response.matchId,

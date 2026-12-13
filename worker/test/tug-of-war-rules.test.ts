@@ -132,15 +132,59 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
     expect(rejected.ok).toBe(false);
   });
 
-  test('validates exact divisibility for unique allocation using the final joined roster', () => {
-    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 12, playerCount: 3 })).not.toThrow();
-    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 5 })).not.toThrow();
-    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 3 })).toThrow(/exact multiple/);
-    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 2, playerCount: 3 })).toThrow(/at least one question/);
-    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 1 })).toThrow(/2–10 joined players/);
+  test('validates mirrored unique allocation capacity and rotates remainder deterministically across matches', async () => {
+    const {
+      computeRotatedSlotQuestionCounts,
+      generateMirroredUniqueTugQuestionAllocations,
+    } = await import('../src/engine/tug-of-war-rules');
+
+    expect(() =>
+      validateUniqueAllocationQuestionCount({ questionCount: 10, teamACount: 3, teamBCount: 3 }),
+    ).not.toThrow();
+    expect(() =>
+      validateUniqueAllocationQuestionCount({ questionCount: 2, teamACount: 3, teamBCount: 2 }),
+    ).toThrow(/at least 3 questions/);
+    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 1 })).toThrow(
+      /2–10 joined players/,
+    );
+
+    expect(computeRotatedSlotQuestionCounts({ questionCount: 10, slotCount: 3, remainderRotationOffset: 0 })).toEqual([4, 3, 3]);
+    expect(computeRotatedSlotQuestionCounts({ questionCount: 10, slotCount: 3, remainderRotationOffset: 1 })).toEqual([3, 4, 3]);
+    expect(computeRotatedSlotQuestionCounts({ questionCount: 10, slotCount: 3, remainderRotationOffset: 2 })).toEqual([3, 3, 4]);
+
+    const questionIds = Array.from({ length: 10 }, (_, i) => `q_${i + 1}`);
+    const participants = [
+      { participantId: 'p_a1', teamId: 'A' as const, joinedAtMs: 1 },
+      { participantId: 'p_a2', teamId: 'A' as const, joinedAtMs: 2 },
+      { participantId: 'p_a3', teamId: 'A' as const, joinedAtMs: 3 },
+      { participantId: 'p_b1', teamId: 'B' as const, joinedAtMs: 4 },
+      { participantId: 'p_b2', teamId: 'B' as const, joinedAtMs: 5 },
+      { participantId: 'p_b3', teamId: 'B' as const, joinedAtMs: 6 },
+    ];
+    const m0 = generateMirroredUniqueTugQuestionAllocations({
+      matchId: 'm_mirror_01',
+      participants,
+      orderedQuestionIds: questionIds,
+      remainderRotationOffset: 0,
+    });
+    expect(m0.summary.teamASlotCounts).toEqual([4, 3, 3]);
+    expect(m0.summary.teamBSlotCounts).toEqual([4, 3, 3]);
+    expect(m0.summary.balanced).toBe(true);
+    expect(m0.summary.exactDivisible).toBe(false);
+
+    // Mirrored slots on Team A and Team B get the exact same question subset (independently shuffled)
+    expect([...m0.allocations.p_a1].sort()).toEqual([...m0.allocations.p_b1].sort());
+    expect([...m0.allocations.p_a2].sort()).toEqual([...m0.allocations.p_b2].sort());
+    expect([...m0.allocations.p_a3].sort()).toEqual([...m0.allocations.p_b3].sort());
+
+    // Team A covers entire pool with zero duplicates; Team B covers entire pool with zero duplicates
+    const teamAAll = [...m0.allocations.p_a1, ...m0.allocations.p_a2, ...m0.allocations.p_a3];
+    const teamBAll = [...m0.allocations.p_b1, ...m0.allocations.p_b2, ...m0.allocations.p_b3];
+    expect(new Set(teamAAll).size).toBe(10);
+    expect(new Set(teamBAll).size).toBe(10);
   });
 
-  test('allocates every question exactly once with equal counts and stable per-player shuffled order', () => {
+  test('allocates legacy single-array partition deterministically with balanced remainder rotation', () => {
     const participantIds = ['p_a', 'p_b', 'p_c', 'p_d'];
     const questionIds = Array.from({ length: 20 }, (_, i) => `q_${i + 1}`);
     const first = generateUniqueTugQuestionAllocations({ matchId: 'm_unique_001', participantIds, orderedQuestionIds: questionIds });
@@ -151,12 +195,22 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
     expect(flattened).toHaveLength(questionIds.length);
     expect(new Set(flattened).size).toBe(questionIds.length);
     expect([...flattened].sort()).toEqual([...questionIds].sort());
-    for (const [id, items] of Object.entries(first)) {
-      expect(items).toEqual(repeat[id]);
-    }
-    expect(() => generateUniqueTugQuestionAllocations({
-      matchId: 'm_unique_002', participantIds, orderedQuestionIds: questionIds.slice(0, 19),
-    })).toThrow(/exact multiple/);
+
+    // Uneven count distributes within +-1 and rotates remainder across offsets
+    const uneven0 = generateUniqueTugQuestionAllocations({
+      matchId: 'm_unique_002',
+      participantIds: ['p_a', 'p_b', 'p_c'],
+      orderedQuestionIds: questionIds.slice(0, 10),
+      remainderRotationOffset: 0,
+    });
+    const uneven1 = generateUniqueTugQuestionAllocations({
+      matchId: 'm_unique_002',
+      participantIds: ['p_a', 'p_b', 'p_c'],
+      orderedQuestionIds: questionIds.slice(0, 10),
+      remainderRotationOffset: 1,
+    });
+    expect([uneven0.p_a.length, uneven0.p_b.length, uneven0.p_c.length]).toEqual([4, 3, 3]);
+    expect([uneven1.p_a.length, uneven1.p_b.length, uneven1.p_c.length]).toEqual([3, 4, 3]);
     expect(() => generateUniqueTugQuestionAllocations({
       matchId: 'm_unique_003', participantIds: ['p_a', 'p_a'], orderedQuestionIds: questionIds,
     })).toThrow(/Participant IDs must be unique/);

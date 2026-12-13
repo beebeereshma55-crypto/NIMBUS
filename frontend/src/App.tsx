@@ -28,6 +28,7 @@ export function App() {
             <Routes>
               <Route path="/" element={<LandingPage />} />
               <Route path="/play" element={<StudentArenaPage />} />
+              <Route path="/admin/login" element={<AdminAccessPage />} />
               <Route path="/admin" element={<AdminAccessPage />} />
               <Route
                 path="/questions"

@@ -47,6 +47,14 @@ export interface MatchQuestionInput {
   readonly basePoints: number;
 }
 
+export interface RosterEntryInput {
+  readonly studentId: string;
+  readonly fullName: string;
+  readonly rollNumber?: string;
+  readonly branch?: string;
+  readonly section?: string;
+}
+
 export interface CreateMatchPayload {
   readonly requestId: string;
   readonly title: string;
@@ -67,6 +75,8 @@ export interface CreateMatchPayload {
     readonly officialTimeLimitSec?: 60 | 120;
     readonly maxParticipants?: number;
     readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+    readonly requireRosterVerification?: boolean;
+    readonly authorizedRoster?: readonly RosterEntryInput[];
     readonly customConfig?: {
       readonly scoringProfile?: ScoringProfile;
       readonly negativeMarkingMilli?: number;
@@ -135,6 +145,14 @@ export interface EngineSnapshotView {
   readonly currentQuestionIndex: number;
   readonly questionCount: number;
   readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+  readonly uniqueAllocationSummary?: {
+    readonly teamASlotCounts: readonly number[];
+    readonly teamBSlotCounts: readonly number[];
+    readonly remainderRotationOffset: number;
+    readonly balanced: boolean;
+    readonly exactDivisible: boolean;
+  };
+  readonly rosterVerificationRequired?: boolean;
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;

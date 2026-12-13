@@ -1,5 +1,6 @@
 import type {
   ArchiveOutboxRecord,
+  AuthorizedRosterEntry,
   CreateMatchRequest,
   GameMode,
   GameType,
@@ -178,6 +179,8 @@ export interface BuildMatchConfigInput {
   readonly officialTimeLimitSec: 60 | 120;
   readonly maxParticipants: number;
   readonly questionDistributionMode?: TugQuestionDistributionMode;
+  readonly requireRosterVerification?: boolean;
+  readonly authorizedRoster?: readonly AuthorizedRosterEntry[];
   readonly questions: readonly MatchQuestionInput[];
   readonly customOptions?: {
     readonly scoringProfile?: ScoringProfile;
@@ -231,6 +234,14 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
     };
   });
 
+  const rosterFields =
+    input.requireRosterVerification && input.authorizedRoster && input.authorizedRoster.length > 0
+      ? {
+          requireRosterVerification: true,
+          authorizedRoster: [...input.authorizedRoster],
+        }
+      : {};
+
   if (input.mode === 'COMPETITION') {
     const cappedMax =
       input.gameType === 'TUG_OF_WAR'
@@ -249,10 +260,12 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
           ? {
               officialTimeLimitSec: input.officialTimeLimitSec,
               maxParticipants: cappedMax,
+              ...rosterFields,
             }
           : {
               maxParticipants: cappedMax,
               questionDistributionMode: 'SHARED_SET',
+              ...rosterFields,
             },
     });
   }
@@ -281,6 +294,7 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
       config: {
         maxParticipants: cappedTugMax,
         questionDistributionMode: distributionMode,
+        ...rosterFields,
         ...(tugScoringProfile
           ? {
               customConfig: {
@@ -314,6 +328,7 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
     questions: normalizedQuestions,
     config: {
       maxParticipants: Math.max(1, Math.min(2000, input.maxParticipants)),
+      ...rosterFields,
       customConfig: {
         scoringProfile: resolvedProfile,
         negativeMarkingMilli: resolvedProfile === 'ACCURACY_NEGATIVE' ? negMilli : 0,
