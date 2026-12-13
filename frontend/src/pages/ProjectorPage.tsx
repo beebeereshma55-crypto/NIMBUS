@@ -2,7 +2,6 @@ import {
   ArrowLeft,
   ChevronDown,
   ChevronUp,
-  Clock3,
   Crown,
   Maximize2,
   Minimize2,
@@ -14,9 +13,10 @@ import {
   Volume2,
   VolumeX,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { LeaderboardTable } from '../components/arena/LeaderboardTable';
+import { ProjectorCountdownTimer } from '../components/arena/QuestionCountdown';
 import { QrCodeCard } from '../components/arena/QrCodeCard';
 import { TugOfWarRope3D } from '../components/arena/TugOfWarRope3D';
 import { Button } from '../components/ui/Button';
@@ -43,8 +43,12 @@ import {
   formatMatchStatus,
   getAvailableHostCommands,
 } from '../lib/match-rules';
-import type { RealtimeCredential } from '../lib/realtime-client';
-import { ServerClock } from '../lib/server-clock';
+import type {
+  FatalWsAuthError,
+  RealtimeCredential,
+  RealtimeStatus,
+} from '../lib/realtime-client';
+import { serverClock } from '../lib/server-clock';
 import { soundEffects } from '../lib/sound-effects';
 
 interface MatchDetails {
@@ -56,19 +60,16 @@ function makeCommandId(): string {
   return crypto.randomUUID().replaceAll('-', '').slice(0, 20);
 }
 
-function mapConnectionState(status: string): ConnectionHealthState {
+function mapConnectionState(status: RealtimeStatus, hasError: boolean): ConnectionHealthState {
   switch (status) {
     case 'connected':
       return 'CONNECTED';
     case 'connecting':
-    case 'authenticating':
       return 'CONNECTING';
     case 'reconnecting':
       return 'RECONNECTING';
-    case 'error':
-      return 'ERROR';
     case 'closed':
-      return 'OFFLINE';
+      return hasError ? 'ERROR' : 'OFFLINE';
     default:
       return 'READY';
   }
@@ -94,13 +95,9 @@ export function ProjectorPage() {
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
   const [activeQuestion, setActiveQuestion] = useState<PublicQuestion | null>(null);
   const [roundDeadlineMs, setRoundDeadlineMs] = useState<number | null>(null);
-  const [remainingMs, setRemainingMs] = useState<number>(0);
 
   const [dockOpen, setDockOpen] = useState(true);
   const [isFullscreen, setIsFullscreen] = useState(false);
-
-  const serverClockRef = useRef(new ServerClock());
-  const lastTickSecRef = useRef<number | null>(null);
 
   const loadMatch = useCallback(
     async (matchId: string) => {
@@ -108,7 +105,7 @@ export function ProjectorPage() {
       setError('');
       try {
         const details = await api.matchDetails<MatchDetails>(matchId);
-        serverClockRef.current.synchronize(details.engine.serverNowMs);
+        serverClock.synchronize(details.engine.serverNowMs);
         setSelectedMatch(details);
         setParticipants([]);
         setLeaderboard([]);
@@ -174,34 +171,9 @@ export function ProjectorPage() {
     return () => document.removeEventListener('fullscreenchange', onFsChange);
   }, []);
 
-  // Server-synced countdown timer tick
-  useEffect(() => {
-    if (!roundDeadlineMs || selectedMatch?.engine.status !== 'IN_PROGRESS') {
-      setRemainingMs(0);
-      return;
-    }
-    const tick = () => {
-      const left = serverClockRef.current.remainingMs(roundDeadlineMs) ?? 0;
-      setRemainingMs(left);
-      const sec = Math.ceil(left / 1000);
-      if (sec > 0 && sec <= 5 && sec !== lastTickSecRef.current) {
-        lastTickSecRef.current = sec;
-        soundEffects.tick(soundEnabled);
-      }
-    };
-    tick();
-    const id = window.setInterval(tick, 150);
-    return () => window.clearInterval(id);
-  }, [roundDeadlineMs, selectedMatch?.engine.status, soundEnabled]);
-
   const handleHostMessage = useCallback(
     (message: ServerWsMessage) => {
       switch (message.type) {
-        case 'connection.ack':
-        case 'auth.validated':
-        case 'pong':
-          serverClockRef.current.synchronize(message.serverNowMs);
-          break;
         case 'lobby.snapshot':
           setParticipants(message.participants);
           break;
@@ -219,18 +191,12 @@ export function ProjectorPage() {
           );
           break;
         case 'question.delivered':
-          serverClockRef.current.synchronize(message.serverNowMs);
           setActiveQuestion(message.question);
           setRoundDeadlineMs(message.deadlineAtMs);
-          lastTickSecRef.current = null;
           soundEffects.select(soundEnabled);
           break;
         case 'timer.sync':
-          serverClockRef.current.synchronize(message.serverNowMs);
-          setRoundDeadlineMs(message.deadlineAtMs);
-          if (message.roundStatus !== 'ACTIVE') {
-            setRemainingMs(0);
-          }
+          setRoundDeadlineMs(message.roundStatus === 'ACTIVE' ? message.deadlineAtMs : null);
           break;
         case 'leaderboard.updated':
           setLeaderboard(message.entries);
@@ -243,11 +209,12 @@ export function ProjectorPage() {
           }
           break;
         case 'reconnect.snapshot':
-          serverClockRef.current.synchronize(message.serverNowMs);
           setParticipants(message.leaderboard.map(({ rank: _rank, ...p }) => p));
           setLeaderboard(message.leaderboard);
           setActiveQuestion(message.currentQuestion);
-          setRoundDeadlineMs(message.activeRound?.deadlineAtMs ?? null);
+          setRoundDeadlineMs(
+            message.activeRound?.roundStatus === 'ACTIVE' ? message.activeRound.deadlineAtMs : null,
+          );
           setSelectedMatch((current) =>
             current
               ? {
@@ -264,7 +231,6 @@ export function ProjectorPage() {
           );
           break;
         case 'match.state':
-          serverClockRef.current.synchronize(message.serverNowMs);
           if (message.status === 'COMPLETED') {
             soundEffects.victory(soundEnabled);
           }
@@ -292,11 +258,17 @@ export function ProjectorPage() {
     [soundEnabled],
   );
 
+  const handleHostFatalAuth = useCallback((detail: FatalWsAuthError) => {
+    setHostCredential(null);
+    setError(`Projector host session ended: ${detail.message}`);
+  }, []);
+
   const hostRealtime = useRealtimeConnection({
     matchId: selectedMatch?.engine.matchId ?? null,
     credential: hostCredential,
     onMessage: handleHostMessage,
     onCredential: setHostCredential,
+    onFatalAuthError: handleHostFatalAuth,
   });
 
   async function toggleFullscreen(): Promise<void> {
@@ -343,8 +315,6 @@ export function ProjectorPage() {
   const joinUrl = selectedMatch
     ? buildJoinLink(window.location.origin, selectedMatch.engine.matchId)
     : '';
-  const remainingSec = Math.ceil(remainingMs / 1000);
-  const timerUrgent = remainingSec > 0 && remainingSec <= 10;
 
   return (
     <div className="arena-shell-bg flex min-h-screen flex-col text-slate-100">
@@ -398,7 +368,9 @@ export function ProjectorPage() {
           )}
 
           {selectedMatch && (
-            <ConnectionStatus state={mapConnectionState(hostRealtime.status)} />
+            <ConnectionStatus
+              state={mapConnectionState(hostRealtime.status, Boolean(hostRealtime.error))}
+            />
           )}
 
           <button
@@ -498,19 +470,11 @@ export function ProjectorPage() {
                 {selectedMatch.engine.status === 'IN_PROGRESS' &&
                   selectedMatch.engine.gameType === 'LIVE_QUIZ' &&
                   roundDeadlineMs && (
-                    <div
-                      className={[
-                        'flex items-center gap-3 rounded-2xl border px-5 py-3',
-                        timerUrgent
-                          ? 'border-rose-400/60 bg-rose-500/15 text-rose-100'
-                          : 'border-cyan-400/45 bg-cyan-500/12 text-cyan-100',
-                      ].join(' ')}
-                    >
-                      <Clock3 className="h-7 w-7" />
-                      <span className="font-mono text-4xl font-black tabular-nums">
-                        {remainingSec}s
-                      </span>
-                    </div>
+                    <ProjectorCountdownTimer
+                      deadlineAtMs={roundDeadlineMs}
+                      active={selectedMatch.engine.status === 'IN_PROGRESS'}
+                      soundEnabled={soundEnabled}
+                    />
                   )}
               </div>
             </div>

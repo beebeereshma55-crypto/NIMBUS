@@ -11,6 +11,7 @@
     "build": "npm run build --workspace=nimbus-frontend",
     "lint": "npm run typecheck --workspace=nimbus-frontend",
     "typecheck": "npm run typecheck --workspace=nimbus-frontend",
+    "test": "npm run test --workspace=nimbus-frontend",
     "preview": "npm run preview --workspace=nimbus-frontend"
   }
 }

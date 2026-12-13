@@ -1,4 +1,5 @@
 import type {
+  ArchiveOutboxRecord,
   CreateMatchRequest,
   GameMode,
   GameType,
@@ -216,6 +217,21 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
     });
   }
 
+  if (input.gameType === 'TUG_OF_WAR') {
+    const cappedTugMax = Math.min(10, Math.max(2, input.maxParticipants));
+    return CreateMatchRequestSchema.parse({
+      requestId: input.requestId,
+      title: input.title.trim(),
+      gameType: 'TUG_OF_WAR',
+      mode: 'CUSTOM',
+      resultRevealPolicy: input.resultRevealPolicy,
+      questions: normalizedQuestions,
+      config: {
+        maxParticipants: cappedTugMax,
+      },
+    });
+  }
+
   const negMilli = Math.max(
     0,
     Math.min(1_000_000, Math.round((input.customOptions?.negativeMarkingPoints ?? 0) * 1000)),
@@ -243,6 +259,67 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
       },
     },
   });
+}
+
+/**
+ * Determines whether a student may change an already-accepted answer for the active question.
+ * - Competition Mode ALWAYS locks after the first accepted answer.
+ * - Tug of War ALWAYS locks (Worker hardcodes `allowAnswerChange: false`).
+ * - Custom Live Quiz allows changes ONLY when the server explicitly advertises `allowAnswerChange === true`
+ *   and the server round deadline has not expired.
+ * Never invents or assumes `true` when the backend omits this flag.
+ */
+export function canStudentChangeAnswer(params: {
+  readonly gameType: GameType | null;
+  readonly mode: GameMode;
+  readonly matchStatus: MatchStatus;
+  readonly serverAllowAnswerChange: boolean | undefined;
+  readonly isDeadlineExpired: boolean;
+}): boolean {
+  if (params.mode !== 'CUSTOM') return false;
+  if (params.gameType !== 'LIVE_QUIZ') return false;
+  if (params.matchStatus !== 'IN_PROGRESS') return false;
+  if (params.isDeadlineExpired) return false;
+  return params.serverAllowAnswerChange === true;
+}
+
+export type AdminMatchResultsAvailability =
+  | 'loading'
+  | 'available'
+  | 'archive_pending'
+  | 'unavailable_backend'
+  | 'not_completed';
+
+/**
+ * Classifies what the Admin Results & Archive panel can truthfully display for a selected match.
+ * Never fabricates historical standings when the backend omits them.
+ */
+export function classifyAdminMatchResultsState(params: {
+  readonly matchStatus: MatchStatus;
+  readonly loadingDetails: boolean;
+  readonly loadingArchive: boolean;
+  readonly leaderboardCount: number;
+  readonly archiveOutbox: ArchiveOutboxRecord | null | undefined;
+}): AdminMatchResultsAvailability {
+  if (params.loadingDetails || params.loadingArchive) {
+    return 'loading';
+  }
+  if (params.leaderboardCount > 0) {
+    return 'available';
+  }
+  if (params.matchStatus === 'COMPLETED') {
+    if (
+      params.archiveOutbox &&
+      (params.archiveOutbox.status === 'PENDING' || params.archiveOutbox.status === 'RETRY_PENDING')
+    ) {
+      return 'archive_pending';
+    }
+    return 'unavailable_backend';
+  }
+  if (params.matchStatus === 'CANCELLED') {
+    return 'unavailable_backend';
+  }
+  return 'not_completed';
 }
 
 export function buildJoinLink(origin: string, matchId: string): string {

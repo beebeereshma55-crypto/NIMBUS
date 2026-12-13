@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import {
   buildCreateMatchPayload,
   buildJoinLink,
+  canStudentChangeAnswer,
+  classifyAdminMatchResultsState,
   formatDurationMs,
   formatScoreMilli,
   getAvailableHostCommands,
@@ -127,4 +129,175 @@ test('buildJoinLink and generateQrMatrix produce valid link and square QR matrix
   assert.equal(matrix.length, matrix[0].length);
   // Top-left finder core pixel is always dark
   assert.equal(matrix[3][3], true);
+});
+
+test('buildCreateMatchPayload omits unsupported Live Quiz customConfig overrides for Tug of War Custom Mode', () => {
+  const payload = buildCreateMatchPayload({
+    requestId: 'req_tug_custom_01',
+    title: 'Custom Tug Round',
+    gameType: 'TUG_OF_WAR',
+    mode: 'CUSTOM',
+    resultRevealPolicy: 'IMMEDIATE',
+    officialTimeLimitSec: 60,
+    maxParticipants: 500,
+    questions: [
+      {
+        questionId: 'q_tug_01',
+        orderIndex: 0,
+        prompt: 'Pull left',
+        options: [
+          { optionId: 'a', label: 'A' },
+          { optionId: 'b', label: 'B' },
+        ],
+        correctOptionId: 'a',
+        explanation: '',
+        timeLimitSec: 30,
+        basePoints: 100,
+      },
+    ],
+    customOptions: {
+      negativeMarkingPoints: 50,
+      allowAnswerChange: true,
+      allowCustomNavigation: true,
+      wholeQuizTimerSec: 300,
+    },
+  });
+
+  assert.equal(payload.gameType, 'TUG_OF_WAR');
+  assert.equal(payload.mode, 'CUSTOM');
+  assert.equal(payload.config?.maxParticipants, 10);
+  assert.equal(payload.config?.customConfig, undefined);
+});
+
+test('canStudentChangeAnswer locks Competition Mode, Tug of War, expired deadlines, and unadvertised Custom Mode', () => {
+  // Competition Mode always locked even if flag is true
+  assert.equal(
+    canStudentChangeAnswer({
+      gameType: 'LIVE_QUIZ',
+      mode: 'COMPETITION',
+      matchStatus: 'IN_PROGRESS',
+      serverAllowAnswerChange: true,
+      isDeadlineExpired: false,
+    }),
+    false,
+  );
+  // Tug of War always locked
+  assert.equal(
+    canStudentChangeAnswer({
+      gameType: 'TUG_OF_WAR',
+      mode: 'CUSTOM',
+      matchStatus: 'IN_PROGRESS',
+      serverAllowAnswerChange: true,
+      isDeadlineExpired: false,
+    }),
+    false,
+  );
+  // Custom Live Quiz when backend omits flag (undefined) must stay locked (never invent true)
+  assert.equal(
+    canStudentChangeAnswer({
+      gameType: 'LIVE_QUIZ',
+      mode: 'CUSTOM',
+      matchStatus: 'IN_PROGRESS',
+      serverAllowAnswerChange: undefined,
+      isDeadlineExpired: false,
+    }),
+    false,
+  );
+  // Custom Live Quiz when explicitly enabled and before deadline -> allowed
+  assert.equal(
+    canStudentChangeAnswer({
+      gameType: 'LIVE_QUIZ',
+      mode: 'CUSTOM',
+      matchStatus: 'IN_PROGRESS',
+      serverAllowAnswerChange: true,
+      isDeadlineExpired: false,
+    }),
+    true,
+  );
+  // Custom Live Quiz after deadline -> locked
+  assert.equal(
+    canStudentChangeAnswer({
+      gameType: 'LIVE_QUIZ',
+      mode: 'CUSTOM',
+      matchStatus: 'IN_PROGRESS',
+      serverAllowAnswerChange: true,
+      isDeadlineExpired: true,
+    }),
+    false,
+  );
+});
+
+test('classifyAdminMatchResultsState accurately separates available, loading, archive_pending, and unavailable_backend', () => {
+  assert.equal(
+    classifyAdminMatchResultsState({
+      matchStatus: 'COMPLETED',
+      loadingDetails: true,
+      loadingArchive: false,
+      leaderboardCount: 0,
+      archiveOutbox: null,
+    }),
+    'loading',
+  );
+  assert.equal(
+    classifyAdminMatchResultsState({
+      matchStatus: 'COMPLETED',
+      loadingDetails: false,
+      loadingArchive: false,
+      leaderboardCount: 12,
+      archiveOutbox: null,
+    }),
+    'available',
+  );
+  assert.equal(
+    classifyAdminMatchResultsState({
+      matchStatus: 'COMPLETED',
+      loadingDetails: false,
+      loadingArchive: false,
+      leaderboardCount: 0,
+      archiveOutbox: {
+        id: 1,
+        status: 'RETRY_PENDING',
+        attempts: 2,
+        archive_digest: 'abc',
+        last_error_code: 'THROTTLED',
+        next_retry_at_ms: 1_750_000_000_000,
+        completed_at_ms: null,
+        publish_sync_status: 'NONE',
+        publish_sync_attempts: 0,
+        publish_next_retry_at_ms: null,
+      },
+    }),
+    'archive_pending',
+  );
+  assert.equal(
+    classifyAdminMatchResultsState({
+      matchStatus: 'COMPLETED',
+      loadingDetails: false,
+      loadingArchive: false,
+      leaderboardCount: 0,
+      archiveOutbox: {
+        id: 1,
+        status: 'COMPLETED',
+        attempts: 1,
+        archive_digest: 'abc',
+        last_error_code: null,
+        next_retry_at_ms: null,
+        completed_at_ms: 1_750_000_000_000,
+        publish_sync_status: 'COMPLETED',
+        publish_sync_attempts: 1,
+        publish_next_retry_at_ms: null,
+      },
+    }),
+    'unavailable_backend',
+  );
+  assert.equal(
+    classifyAdminMatchResultsState({
+      matchStatus: 'LOBBY',
+      loadingDetails: false,
+      loadingArchive: false,
+      leaderboardCount: 0,
+      archiveOutbox: null,
+    }),
+    'not_completed',
+  );
 });

@@ -4,6 +4,7 @@ import type {
   JoinMatchRequest,
   JoinMatchResponse,
   PublicMatchStatusResponse,
+  ReconnectMatchResponse,
   WorkerHealthResponse,
 } from '../contracts/api';
 import { CreateMatchRequestSchema, JoinMatchRequestSchema, ReconnectHttpRequestSchema } from '../contracts/api';
@@ -106,7 +107,7 @@ export class NimbusApiClient {
     });
   }
 
-  reconnectMatch(matchId: string, reconnectToken: string): Promise<JoinMatchResponse> {
+  reconnectMatch(matchId: string, reconnectToken: string): Promise<ReconnectMatchResponse> {
     const body = ReconnectHttpRequestSchema.parse({ reconnectToken });
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/reconnect`, {
       method: 'POST',

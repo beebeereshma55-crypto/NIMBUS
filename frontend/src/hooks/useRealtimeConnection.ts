@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import type { ServerWsMessage } from '../contracts/ws';
 import {
   NimbusRealtimeClient,
+  type FatalWsAuthError,
   type RealtimeCredential,
   type RealtimeStatus,
 } from '../lib/realtime-client';
@@ -11,6 +12,7 @@ export interface UseRealtimeConnectionOptions {
   readonly credential: RealtimeCredential | null;
   readonly onMessage?: (message: ServerWsMessage) => void;
   readonly onCredential?: (credential: RealtimeCredential) => void;
+  readonly onFatalAuthError?: (detail: FatalWsAuthError) => void;
 }
 
 export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
@@ -19,14 +21,19 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
   credentialRef.current = options.credential;
   const messageHandlerRef = useRef(options.onMessage);
   const credentialHandlerRef = useRef(options.onCredential);
+  const fatalAuthHandlerRef = useRef(options.onFatalAuthError);
+
   const [status, setStatus] = useState<RealtimeStatus>('idle');
-  const [lastMessage, setLastMessage] = useState<ServerWsMessage | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [fatalAuthError, setFatalAuthError] = useState<FatalWsAuthError | null>(null);
 
   useEffect(() => {
     messageHandlerRef.current = options.onMessage;
     credentialHandlerRef.current = options.onCredential;
-  }, [options.onMessage, options.onCredential]);
+    fatalAuthHandlerRef.current = options.onFatalAuthError;
+  }, [options.onMessage, options.onCredential, options.onFatalAuthError]);
+
+  const hasCredential = Boolean(options.credential);
 
   useEffect(() => {
     const initialCredential = credentialRef.current;
@@ -35,16 +42,28 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
       return;
     }
 
+    setError(null);
+    setFatalAuthError(null);
+
     const client = new NimbusRealtimeClient({
       matchId: options.matchId,
       credential: initialCredential,
-      onStatus: setStatus,
+      onStatus: (nextStatus) => {
+        setStatus(nextStatus);
+        if (nextStatus === 'connected') {
+          setError(null);
+        }
+      },
       onMessage: (message) => {
-        setLastMessage(message);
         messageHandlerRef.current?.(message);
       },
       onCredential: (credential) => credentialHandlerRef.current?.(credential),
       onError: (cause) => setError(cause.message),
+      onFatalAuthError: (detail) => {
+        setFatalAuthError(detail);
+        setError(detail.message);
+        fatalAuthHandlerRef.current?.(detail);
+      },
       onProtocolError: setError,
     });
     clientRef.current = client;
@@ -54,7 +73,7 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
       client.close();
       if (clientRef.current === client) clientRef.current = null;
     };
-  }, [options.matchId, Boolean(options.credential)]);
+  }, [options.matchId, hasCredential]);
 
   const send = useCallback((message: Parameters<NimbusRealtimeClient['send']>[0]) => {
     return clientRef.current?.send(message) ?? false;
@@ -65,5 +84,5 @@ export function useRealtimeConnection(options: UseRealtimeConnectionOptions) {
     clientRef.current = null;
   }, []);
 
-  return { status, lastMessage, error, send, disconnect };
+  return { status, error, fatalAuthError, send, disconnect };
 }

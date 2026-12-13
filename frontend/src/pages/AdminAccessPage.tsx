@@ -53,13 +53,18 @@ import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import {
   buildCreateMatchPayload,
   buildJoinLink,
+  classifyAdminMatchResultsState,
   formatMatchStatus,
   formatRevealPolicy,
   getAvailableHostCommands,
   type HostControlDefinition,
 } from '../lib/match-rules';
 import { STARTER_QUESTIONS, readStoredQuestionPacks } from '../lib/question-packs-store';
-import type { RealtimeCredential } from '../lib/realtime-client';
+import type {
+  FatalWsAuthError,
+  RealtimeCredential,
+  RealtimeStatus,
+} from '../lib/realtime-client';
 
 type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'archive';
 
@@ -76,19 +81,16 @@ function makeSafeId(): string {
   return crypto.randomUUID().replaceAll('-', '').slice(0, 20);
 }
 
-function mapConnectionState(status: string): ConnectionHealthState {
+function mapConnectionState(status: RealtimeStatus, hasError: boolean): ConnectionHealthState {
   switch (status) {
     case 'connected':
       return 'CONNECTED';
     case 'connecting':
-    case 'authenticating':
       return 'CONNECTING';
     case 'reconnecting':
       return 'RECONNECTING';
-    case 'error':
-      return 'ERROR';
     case 'closed':
-      return 'OFFLINE';
+      return hasError ? 'ERROR' : 'OFFLINE';
     default:
       return 'READY';
   }
@@ -120,6 +122,7 @@ export function AdminAccessPage() {
   const [archiveOutbox, setArchiveOutbox] = useState<ArchiveOutboxRecord | null | undefined>(
     undefined,
   );
+  const [loadingArchive, setLoadingArchive] = useState(false);
 
   // Local Question Packs
   const [packs, setPacks] = useState<LocalQuestionPack[]>(() => readStoredQuestionPacks());
@@ -275,11 +278,17 @@ export function AdminAccessPage() {
     }
   }, []);
 
+  const handleHostFatalAuth = useCallback((detail: FatalWsAuthError) => {
+    setHostCredential(null);
+    setError(`Host realtime session ended: ${detail.message}`);
+  }, []);
+
   const hostRealtime = useRealtimeConnection({
     matchId: selectedMatch?.engine.matchId ?? null,
     credential: hostCredential,
     onMessage: handleHostMessage,
     onCredential: setHostCredential,
+    onFatalAuthError: handleHostFatalAuth,
   });
 
   const refreshMatches = useCallback(
@@ -298,11 +307,14 @@ export function AdminAccessPage() {
   const loadArchiveStatus = useCallback(
     async (matchId: string, client: NimbusApiClient | null = api) => {
       if (!client) return;
+      setLoadingArchive(true);
       try {
         const res = await client.archiveStatus(matchId);
         setArchiveOutbox(res.outbox ?? null);
       } catch {
         setArchiveOutbox(null);
+      } finally {
+        setLoadingArchive(false);
       }
     },
     [api],
@@ -1107,53 +1119,75 @@ export function AdminAccessPage() {
 
                 {/* Custom Mode Controls */}
                 {mode === 'CUSTOM' && (
-                  <div className="mt-4 grid gap-4 border-t border-slate-800/80 pt-4 sm:grid-cols-2">
-                    <Input
-                      label="Negative marking (points)"
-                      type="number"
-                      min={0}
-                      max={1000}
-                      step={0.5}
-                      value={negativeMarkingPoints}
-                      onChange={(e) => setNegativeMarkingPoints(Math.max(0, Number(e.target.value) || 0))}
-                    />
-                    <Input
-                      label="Max participants"
-                      type="number"
-                      min={1}
-                      max={2000}
-                      value={maxParticipants}
-                      onChange={(e) => setMaxParticipants(Math.max(1, Number(e.target.value) || 10))}
-                    />
-                    <Input
-                      label="Whole-quiz timer (sec, optional)"
-                      type="number"
-                      min={10}
-                      max={14400}
-                      placeholder="Leave blank for per-question timers"
-                      value={wholeQuizTimerSec}
-                      onChange={(e) => setWholeQuizTimerSec(e.target.value)}
-                    />
-                    <div className="flex flex-col justify-center gap-2.5 pt-2">
-                      <label className="flex items-center gap-2 text-xs text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={allowAnswerChange}
-                          onChange={(e) => setAllowAnswerChange(e.target.checked)}
-                          className="h-4 w-4 accent-amber-400"
+                  <div className="mt-4 border-t border-slate-800/80 pt-4">
+                    {gameType === 'TUG_OF_WAR' ? (
+                      <div className="rounded-2xl border border-amber-400/30 bg-amber-500/8 p-4 text-xs leading-relaxed text-amber-100">
+                        <p className="font-semibold text-amber-200">
+                          Tug of War Custom Mode Scope
+                        </p>
+                        <p className="mt-1.5 text-amber-100/90">
+                          In Tug of War Custom Mode, per-question timers and base points come from
+                          your Question Set, and you can choose any Result Reveal Policy below. Team
+                          limits remain 1–5 players per team (max 10). Live Quiz custom overrides
+                          (negative marking, whole-quiz timer, answer changes, and custom
+                          navigation) are not applied by the Tug of War Worker engine and are hidden
+                          here.
+                        </p>
+                      </div>
+                    ) : (
+                      <div className="grid gap-4 sm:grid-cols-2">
+                        <Input
+                          label="Negative marking (points)"
+                          type="number"
+                          min={0}
+                          max={1000}
+                          step={0.5}
+                          value={negativeMarkingPoints}
+                          onChange={(e) =>
+                            setNegativeMarkingPoints(Math.max(0, Number(e.target.value) || 0))
+                          }
                         />
-                        Allow changing submitted answers
-                      </label>
-                      <label className="flex items-center gap-2 text-xs text-slate-200">
-                        <input
-                          type="checkbox"
-                          checked={allowCustomNavigation}
-                          onChange={(e) => setAllowCustomNavigation(e.target.checked)}
-                          className="h-4 w-4 accent-amber-400"
+                        <Input
+                          label="Max participants"
+                          type="number"
+                          min={1}
+                          max={2000}
+                          value={maxParticipants}
+                          onChange={(e) =>
+                            setMaxParticipants(Math.max(1, Number(e.target.value) || 10))
+                          }
                         />
-                        Allow custom question navigation
-                      </label>
-                    </div>
+                        <Input
+                          label="Whole-quiz timer (sec, optional)"
+                          type="number"
+                          min={10}
+                          max={14400}
+                          placeholder="Leave blank for per-question timers"
+                          value={wholeQuizTimerSec}
+                          onChange={(e) => setWholeQuizTimerSec(e.target.value)}
+                        />
+                        <div className="flex flex-col justify-center gap-2.5 pt-2">
+                          <label className="flex items-center gap-2 text-xs text-slate-200">
+                            <input
+                              type="checkbox"
+                              checked={allowAnswerChange}
+                              onChange={(e) => setAllowAnswerChange(e.target.checked)}
+                              className="h-4 w-4 accent-amber-400"
+                            />
+                            Allow changing submitted answers
+                          </label>
+                          <label className="flex items-center gap-2 text-xs text-slate-200">
+                            <input
+                              type="checkbox"
+                              checked={allowCustomNavigation}
+                              onChange={(e) => setAllowCustomNavigation(e.target.checked)}
+                              className="h-4 w-4 accent-amber-400"
+                            />
+                            Allow custom question navigation
+                          </label>
+                        </div>
+                      </div>
+                    )}
                   </div>
                 )}
               </div>
@@ -1181,6 +1215,15 @@ export function AdminAccessPage() {
                     </option>
                   ))}
                 </select>
+                {gameType === 'TUG_OF_WAR' && resultRevealPolicy !== 'IMMEDIATE' && (
+                  <p className="mt-2 rounded-xl border border-cyan-400/25 bg-cyan-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-cyan-100">
+                    Host Console &amp; Projector Stage always display the live 3D rope. Under{' '}
+                    <strong>{formatRevealPolicy(resultRevealPolicy)}</strong>, the Worker withholds
+                    live rope and team-score updates from student devices until results are
+                    revealed. Choose <strong>Immediate reveal</strong> if students should also watch
+                    live rope movement on their phones.
+                  </p>
+                )}
               </div>
             </section>
 
@@ -1352,7 +1395,7 @@ export function AdminAccessPage() {
 
                     <div className="flex flex-wrap items-center gap-2.5">
                       <ConnectionStatus
-                        state={mapConnectionState(hostRealtime.status)}
+                        state={mapConnectionState(hostRealtime.status, Boolean(hostRealtime.error))}
                         detail={
                           hostRealtime.status === 'connected'
                             ? 'Host WS Live'
@@ -1874,9 +1917,103 @@ export function AdminAccessPage() {
               />
             )}
 
-            {leaderboard.length > 0 && (
-              <LeaderboardTable entries={leaderboard} title="Final Match Standings" />
-            )}
+            {selectedMatch && (() => {
+              const resultsState = classifyAdminMatchResultsState({
+                matchStatus: selectedMatch.engine.status,
+                loadingDetails: busy,
+                loadingArchive,
+                leaderboardCount: leaderboard.length,
+                archiveOutbox,
+              });
+
+              if (resultsState === 'available') {
+                return (
+                  <div className="space-y-2">
+                    <div className="flex items-center justify-between px-1">
+                      <span className="text-xs font-semibold text-emerald-300">
+                        Participant Standings
+                      </span>
+                      <StatusBadge label="Results Available" tone="emerald" />
+                    </div>
+                    <LeaderboardTable entries={leaderboard} title="Final Match Standings" />
+                  </div>
+                );
+              }
+
+              if (resultsState === 'loading') {
+                return (
+                  <section className="surface-panel rounded-3xl p-6">
+                    <div className="flex items-center justify-between gap-3">
+                      <h3 className="font-display text-base font-bold text-white">
+                        Participant Standings
+                      </h3>
+                      <StatusBadge label="Results Loading" tone="cyan" />
+                    </div>
+                    <p className="mt-3 text-xs text-slate-400">
+                      Loading match details and DynamoDB archive outbox status from the Worker…
+                    </p>
+                  </section>
+                );
+              }
+
+              if (resultsState === 'archive_pending') {
+                return (
+                  <section className="surface-panel rounded-3xl p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h3 className="font-display text-base font-bold text-white">
+                        Participant Standings
+                      </h3>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <StatusBadge label="Archive Pending" tone="amber" />
+                        <StatusBadge label="Standings Unavailable via HTTP" tone="neutral" />
+                      </div>
+                    </div>
+                    <p className="mt-3 text-xs leading-relaxed text-slate-300">
+                      This match&apos;s permanent archive write to Amazon DynamoDB is still in
+                      progress ({archiveOutbox?.status}). Final results are durably stored in the
+                      GameRoom Durable Object, and the current{' '}
+                      <code className="font-mono text-slate-200">GET /api/matches/:matchId</code>{' '}
+                      endpoint does not return historical participant leaderboard rows once the live
+                      host socket closes.
+                    </p>
+                  </section>
+                );
+              }
+
+              if (resultsState === 'unavailable_backend') {
+                return (
+                  <section className="surface-panel rounded-3xl p-6">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <h3 className="font-display text-base font-bold text-white">
+                        Participant Standings
+                      </h3>
+                      <StatusBadge label="Unavailable from Current Backend" tone="neutral" />
+                    </div>
+                    <p className="mt-3 text-xs leading-relaxed text-slate-300">
+                      Historical participant standings are not exposed by the current Worker HTTP
+                      API (<code className="font-mono text-slate-200">GET /api/matches/:matchId</code>{' '}
+                      returns match metadata and Tug of War team summary only, and DynamoDB read
+                      endpoints are not yet deployed). No placeholder standings are fabricated here.
+                    </p>
+                  </section>
+                );
+              }
+
+              return (
+                <section className="surface-panel rounded-3xl p-6">
+                  <div className="flex flex-wrap items-center justify-between gap-3">
+                    <h3 className="font-display text-base font-bold text-white">
+                      Participant Standings
+                    </h3>
+                    <StatusBadge label="Match In Progress / Waiting" tone="cyan" />
+                  </div>
+                  <p className="mt-3 text-xs leading-relaxed text-slate-400">
+                    Standings populate automatically via the live Host WebSocket once participants
+                    join and submit answers.
+                  </p>
+                </section>
+              );
+            })()}
           </div>
         )}
       </div>

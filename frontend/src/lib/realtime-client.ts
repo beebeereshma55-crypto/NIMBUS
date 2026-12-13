@@ -1,6 +1,7 @@
 import {
   ClientWsMessageSchema,
-  MAX_WS_MESSAGE_BYTES,
+  MAX_WS_INBOUND_MESSAGE_BYTES,
+  MAX_WS_OUTBOUND_MESSAGE_BYTES,
   ServerWsMessageSchema,
   WS_PROTOCOL_VERSION,
   type ClientWsMessage,
@@ -8,10 +9,29 @@ import {
 } from '../contracts/ws';
 import { serverClock } from './server-clock';
 
+export { MAX_WS_INBOUND_MESSAGE_BYTES, MAX_WS_OUTBOUND_MESSAGE_BYTES };
+
 export type RealtimeStatus = 'idle' | 'connecting' | 'connected' | 'reconnecting' | 'closed';
 export type RealtimeCredential =
   | { readonly type: 'session'; readonly token: string }
   | { readonly type: 'reconnect'; readonly token: string };
+
+export interface FatalWsAuthError {
+  readonly code: number;
+  readonly reason: string;
+  readonly serverCode?: string;
+  readonly message: string;
+}
+
+export interface WebSocketLike {
+  readonly readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: 'open', listener: () => void): void;
+  addEventListener(type: 'message', listener: (event: MessageEvent<string | ArrayBuffer>) => void): void;
+  addEventListener(type: 'error', listener: () => void): void;
+  addEventListener(type: 'close', listener: (event: CloseEvent) => void): void;
+}
 
 export interface RealtimeClientOptions {
   readonly matchId: string;
@@ -21,12 +41,113 @@ export interface RealtimeClientOptions {
   readonly onMessage?: (message: ServerWsMessage) => void;
   readonly onCredential?: (credential: RealtimeCredential) => void;
   readonly onError?: (error: Error) => void;
+  readonly onFatalAuthError?: (detail: FatalWsAuthError) => void;
   readonly onProtocolError?: (message: string) => void;
   readonly maxReconnectAttempts?: number;
+  /** Maximum accepted server->client frame size in bytes (defaults to 256 KiB). */
+  readonly maxInboundMessageBytes?: number;
+  /** Optional socket factory for deterministic unit tests. */
+  readonly createSocket?: (url: string) => WebSocketLike;
 }
 
+export const FATAL_AUTH_WS_CLOSE_CODES = new Set<number>([4001, 4003]);
+export const FATAL_AUTH_SERVER_ERROR_CODES = new Set<string>([
+  'INVALID_SESSION',
+  'SESSION_REVOKED',
+  'SESSION_EXPIRED',
+  'UNAUTHORIZED',
+  'FORBIDDEN',
+]);
+
+const WS_READY_STATE_CONNECTING = 0;
+const WS_READY_STATE_OPEN = 1;
 const MAX_RECONNECT_DELAY_MS = 15_000;
 const HEARTBEAT_INTERVAL_MS = 25_000;
+const textEncoder = new TextEncoder();
+
+export type WsCloseDisposition =
+  | {
+      readonly action: 'halt_fatal_auth';
+      readonly code: number;
+      readonly reason: string;
+      readonly serverCode?: string;
+      readonly message: string;
+    }
+  | {
+      readonly action: 'halt_protocol';
+      readonly code: number;
+      readonly reason: string;
+      readonly message: string;
+    }
+  | {
+      readonly action: 'reconnect';
+      readonly code: number;
+      readonly reason: string;
+    };
+
+/**
+ * Pure state-machine classifier for WebSocket close events.
+ * Fatal session/authentication errors (`4001`, `4003`, or non-retryable auth errors)
+ * halt automatic retries immediately; network/transient closures schedule backoff reconnects.
+ */
+export function classifyWsClose(
+  code: number,
+  reason: string,
+  lastFatalAuthServerError: { readonly code: string; readonly message: string } | null = null,
+  protocolHalted = false,
+): WsCloseDisposition {
+  const cleanReason = reason.trim();
+
+  if (protocolHalted || code === 1009) {
+    return {
+      action: 'halt_protocol',
+      code,
+      reason: cleanReason,
+      message:
+        cleanReason ||
+        'Realtime frame exceeded the maximum client protocol safety limit. Refresh the page or reduce snapshot size.',
+    };
+  }
+
+  if (FATAL_AUTH_WS_CLOSE_CODES.has(code)) {
+    const message =
+      code === 4003
+        ? 'Your session was revoked by the host. Please return to the entry screen if you need to rejoin.'
+        : cleanReason.toLowerCase().includes('revoked')
+          ? 'Your session was revoked by the host. Please return to the entry screen.'
+          : 'Your match session expired or is no longer valid. Please rejoin the match.';
+    return {
+      action: 'halt_fatal_auth',
+      code,
+      reason: cleanReason,
+      serverCode: lastFatalAuthServerError?.code,
+      message,
+    };
+  }
+
+  if (lastFatalAuthServerError) {
+    return {
+      action: 'halt_fatal_auth',
+      code,
+      reason: cleanReason,
+      serverCode: lastFatalAuthServerError.code,
+      message: lastFatalAuthServerError.message,
+    };
+  }
+
+  return {
+    action: 'reconnect',
+    code,
+    reason: cleanReason,
+  };
+}
+
+export function computeReconnectDelayMs(attempt: number, randomUnit = Math.random()): number {
+  const safeAttempt = Math.max(0, Math.floor(attempt));
+  const clampedRandom = Math.max(0, Math.min(1, randomUnit));
+  const base = Math.min(MAX_RECONNECT_DELAY_MS, 500 * 2 ** safeAttempt);
+  return Math.round(base * (0.8 + clampedRandom * 0.4));
+}
 
 function createMessageId(): string {
   if (typeof crypto !== 'undefined' && 'randomUUID' in crypto) return crypto.randomUUID();
@@ -34,20 +155,23 @@ function createMessageId(): string {
 }
 
 function socketUrl(baseUrl: string | undefined, matchId: string): string {
-  const source = baseUrl || window.location.origin;
+  const source =
+    baseUrl || (typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000');
   const url = new URL(`/api/matches/${encodeURIComponent(matchId)}/ws`, source);
   url.protocol = url.protocol === 'https:' ? 'wss:' : 'ws:';
   return url.toString();
 }
 
 export class NimbusRealtimeClient {
-  private socket: WebSocket | null = null;
+  private socket: WebSocketLike | null = null;
   private status: RealtimeStatus = 'idle';
   private credential: RealtimeCredential;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private heartbeatTimer: ReturnType<typeof setInterval> | null = null;
   private reconnectAttempts = 0;
   private intentionalClose = false;
+  private protocolHalted = false;
+  private lastFatalAuthServerError: { readonly code: string; readonly message: string } | null = null;
   private lastEventSeq = -1;
 
   constructor(private readonly options: RealtimeClientOptions) {
@@ -55,8 +179,24 @@ export class NimbusRealtimeClient {
   }
 
   connect(): void {
-    if (this.status === 'connecting' || this.status === 'connected' || this.status === 'reconnecting') return;
+    if (
+      this.status === 'connecting' ||
+      this.status === 'connected' ||
+      this.status === 'reconnecting' ||
+      this.reconnectTimer !== null
+    ) {
+      return;
+    }
+    if (
+      this.socket &&
+      (this.socket.readyState === WS_READY_STATE_CONNECTING ||
+        this.socket.readyState === WS_READY_STATE_OPEN)
+    ) {
+      return;
+    }
     this.intentionalClose = false;
+    this.protocolHalted = false;
+    this.lastFatalAuthServerError = null;
     this.openSocket();
   }
 
@@ -67,11 +207,21 @@ export class NimbusRealtimeClient {
 
   private openSocket(): void {
     if (this.intentionalClose) return;
+    if (
+      this.socket &&
+      (this.socket.readyState === WS_READY_STATE_CONNECTING ||
+        this.socket.readyState === WS_READY_STATE_OPEN)
+    ) {
+      return;
+    }
     this.setStatus(this.reconnectAttempts === 0 ? 'connecting' : 'reconnecting');
 
-    let socket: WebSocket;
+    const url = socketUrl(this.options.baseUrl, this.options.matchId);
+    let socket: WebSocketLike;
     try {
-      socket = new WebSocket(socketUrl(this.options.baseUrl, this.options.matchId));
+      socket = this.options.createSocket
+        ? this.options.createSocket(url)
+        : (new WebSocket(url) as unknown as WebSocketLike);
     } catch (error) {
       this.options.onError?.(error instanceof Error ? error : new Error('WebSocket connection failed.'));
       this.scheduleReconnect();
@@ -80,6 +230,7 @@ export class NimbusRealtimeClient {
     this.socket = socket;
 
     socket.addEventListener('open', () => {
+      if (this.socket !== socket || this.intentionalClose) return;
       const auth: ClientWsMessage = {
         protocolVersion: WS_PROTOCOL_VERSION,
         messageId: createMessageId(),
@@ -93,15 +244,26 @@ export class NimbusRealtimeClient {
     });
 
     socket.addEventListener('message', (event: MessageEvent<string | ArrayBuffer>) => {
+      if (this.socket !== socket) return;
       const raw = typeof event.data === 'string'
         ? event.data
         : event.data instanceof ArrayBuffer
           ? new TextDecoder().decode(event.data)
           : '';
       if (!raw) return;
-      if (new TextEncoder().encode(raw).byteLength > MAX_WS_MESSAGE_BYTES) {
-        this.options.onProtocolError?.('Server message exceeded the 16 KB protocol limit.');
+
+      const maxInboundBytes = this.options.maxInboundMessageBytes ?? MAX_WS_INBOUND_MESSAGE_BYTES;
+      const frameBytes = textEncoder.encode(raw).byteLength;
+      if (frameBytes > maxInboundBytes) {
+        const limitKiB = Math.round(maxInboundBytes / 1024);
+        const errMsg = `Server message (${frameBytes.toLocaleString()} bytes) exceeded the ${limitKiB} KiB client safety limit.`;
+        this.protocolHalted = true;
+        this.intentionalClose = true;
+        this.stopHeartbeat();
+        this.options.onProtocolError?.(errMsg);
         socket.close(1009, 'Message too large');
+        if (this.socket === socket) this.socket = null;
+        this.setStatus('closed');
         return;
       }
 
@@ -138,24 +300,70 @@ export class NimbusRealtimeClient {
         this.credential = { type: 'reconnect', token: message.reconnectToken };
         this.options.onCredential?.(this.credential);
         this.reconnectAttempts = 0;
+        this.lastFatalAuthServerError = null;
         this.setStatus('connected');
         this.startHeartbeat();
       } else if (message.type === 'connection.ack') {
         this.setStatus('connected');
       } else if (message.type === 'error' && !message.retryable) {
+        if (FATAL_AUTH_SERVER_ERROR_CODES.has(message.code)) {
+          this.lastFatalAuthServerError = { code: message.code, message: message.message };
+        }
         this.options.onError?.(new Error(`${message.code}: ${message.message}`));
       }
       this.options.onMessage?.(message);
     });
 
     socket.addEventListener('error', () => {
+      if (this.socket !== socket) return;
       this.options.onError?.(new Error('WebSocket connection encountered a network error.'));
     });
 
-    socket.addEventListener('close', () => {
+    socket.addEventListener('close', (event: CloseEvent) => {
+      if (this.socket !== socket) return;
       this.stopHeartbeat();
-      if (this.socket === socket) this.socket = null;
-      if (!this.intentionalClose) this.scheduleReconnect();
+      this.socket = null;
+      if (this.intentionalClose) {
+        this.setStatus('closed');
+        return;
+      }
+
+      const disposition = classifyWsClose(
+        event.code,
+        event.reason ?? '',
+        this.lastFatalAuthServerError,
+        this.protocolHalted,
+      );
+
+      if (disposition.action === 'halt_fatal_auth') {
+        this.intentionalClose = true;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.setStatus('closed');
+        this.options.onFatalAuthError?.({
+          code: disposition.code,
+          reason: disposition.reason,
+          serverCode: disposition.serverCode,
+          message: disposition.message,
+        });
+        this.options.onError?.(new Error(disposition.message));
+        return;
+      }
+
+      if (disposition.action === 'halt_protocol') {
+        this.intentionalClose = true;
+        if (this.reconnectTimer) {
+          clearTimeout(this.reconnectTimer);
+          this.reconnectTimer = null;
+        }
+        this.setStatus('closed');
+        this.options.onProtocolError?.(disposition.message);
+        return;
+      }
+
+      this.scheduleReconnect();
     });
   }
 
@@ -167,8 +375,7 @@ export class NimbusRealtimeClient {
       this.options.onError?.(new Error('Could not reconnect. Please check your connection and try again.'));
       return;
     }
-    const base = Math.min(MAX_RECONNECT_DELAY_MS, 500 * 2 ** this.reconnectAttempts);
-    const delay = Math.round(base * (0.8 + Math.random() * 0.4));
+    const delay = computeReconnectDelayMs(this.reconnectAttempts);
     this.reconnectAttempts += 1;
     this.setStatus('reconnecting');
     this.reconnectTimer = setTimeout(() => {
@@ -197,9 +404,9 @@ export class NimbusRealtimeClient {
 
   send(input: ClientWsMessage): boolean {
     const parsed = ClientWsMessageSchema.safeParse(input);
-    if (!parsed.success || !this.socket || this.socket.readyState !== WebSocket.OPEN) return false;
+    if (!parsed.success || !this.socket || this.socket.readyState !== WS_READY_STATE_OPEN) return false;
     const encoded = JSON.stringify(parsed.data);
-    if (new TextEncoder().encode(encoded).byteLength > MAX_WS_MESSAGE_BYTES) return false;
+    if (textEncoder.encode(encoded).byteLength > MAX_WS_OUTBOUND_MESSAGE_BYTES) return false;
     this.socket.send(encoded);
     return true;
   }
@@ -209,8 +416,9 @@ export class NimbusRealtimeClient {
     if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
     this.reconnectTimer = null;
     this.stopHeartbeat();
-    this.socket?.close(1000, 'Client closed');
+    const activeSocket = this.socket;
     this.socket = null;
+    activeSocket?.close(1000, 'Client closed');
     this.setStatus('closed');
   }
 

@@ -10,7 +10,17 @@ import {
  */
 
 export const WS_PROTOCOL_VERSION = '1.0' as const;
+/**
+ * Outbound (client -> server) WebSocket frame limit matching `worker/src/protocol/ws-protocol.ts`.
+ */
 export const MAX_WS_MESSAGE_BYTES = 16 * 1024;
+export const MAX_WS_OUTBOUND_MESSAGE_BYTES = MAX_WS_MESSAGE_BYTES;
+/**
+ * Bounded inbound (server -> client) WebSocket frame limit (256 KiB).
+ * Accommodates full host/projector snapshots for up to 500 participants (~90–180 KiB)
+ * while still protecting browser clients against unexpectedly large or malicious frames.
+ */
+export const MAX_WS_INBOUND_MESSAGE_BYTES = 256 * 1024;
 
 const BaseEnvelopeFields = {
   protocolVersion: z.literal(WS_PROTOCOL_VERSION),
@@ -286,6 +296,7 @@ export const ServerReconnectSnapshotSchema = z.object({
   tugState: TugLiveStateSchema.optional(),
   serverNowMs: z.number().int().nonnegative(),
 });
+export type ServerReconnectSnapshot = z.infer<typeof ServerReconnectSnapshotSchema>;
 
 export const ServerErrorSchema = z.object({
   ...BaseEnvelopeFields,

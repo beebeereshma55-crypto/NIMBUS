@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import type { ServerReconnectSnapshot } from './ws';
 
 /**
  * Pure browser-safe HTTP request schemas and API contracts matching `worker/src/protocol/http-schemas.ts`
@@ -153,6 +154,13 @@ export interface PublicMatchStatusResponse {
   readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
   readonly resultsPublished: boolean;
   readonly resultRevealPolicy: ResultRevealPolicy;
+  /** Optional server-advertised Custom Mode flags (populated only when returned by Worker). */
+  readonly allowAnswerChange?: boolean;
+  readonly customConfig?: {
+    readonly allowAnswerChange?: boolean;
+    readonly allowCustomNavigation?: boolean;
+    readonly wholeQuizTimerSec?: number | null;
+  };
 }
 
 export interface CoordinatorMatchSummary {
@@ -173,6 +181,21 @@ export interface JoinMatchResponse {
   readonly sessionToken: string;
   readonly reconnectToken: string;
   readonly reconnectTokenExpiresAtMs: number;
+}
+
+/**
+ * Exact HTTP response returned by `POST /api/matches/:matchId/reconnect`
+ * (`worker/src/durable-objects/game-room.ts#reconnectWithToken`).
+ */
+export interface ReconnectMatchResponse {
+  readonly matchId: string;
+  readonly sessionId: string;
+  readonly role: 'HOST' | 'PLAYER';
+  readonly principalId: string;
+  readonly sessionToken: string;
+  readonly reconnectToken: string;
+  readonly reconnectTokenExpiresAtMs: number;
+  readonly snapshot: ServerReconnectSnapshot;
 }
 
 export interface TugTeamProgressView {

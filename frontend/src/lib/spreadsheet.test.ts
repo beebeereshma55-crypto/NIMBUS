@@ -1,12 +1,104 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  MAX_XLSX_FILE_BYTES,
+  MAX_XLSX_ZIP_ENTRIES,
   parseCsvRows,
   serializeQuestionsToCsv,
   serializeQuestionsToXlsx,
   stageQuestionFileImport,
 } from './spreadsheet';
 import { STARTER_QUESTIONS } from './question-packs-store';
+
+async function deflateRaw(input: Uint8Array): Promise<Uint8Array> {
+  const cs = new CompressionStream('deflate-raw');
+  const writer = cs.writable.getWriter();
+  const copy = new Uint8Array(input.byteLength);
+  copy.set(input);
+  const writeDone = writer.write(copy).then(() => writer.close());
+  const reader = cs.readable.getReader();
+  const chunks: Uint8Array[] = [];
+  let total = 0;
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  await writeDone;
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return out;
+}
+
+function buildSyntheticZip(
+  entries: ReadonlyArray<{
+    readonly name: string;
+    readonly data: Uint8Array;
+    readonly method: 0 | 8;
+    readonly declaredUncompressedSize?: number;
+  }>,
+  overrideEntryCount?: number,
+): ArrayBuffer {
+  const encoder = new TextEncoder();
+  const localParts: Uint8Array[] = [];
+  const centralParts: Uint8Array[] = [];
+  let offset = 0;
+
+  for (const entry of entries) {
+    const nameBytes = encoder.encode(entry.name);
+    const uncompressedSize = entry.declaredUncompressedSize ?? entry.data.byteLength;
+
+    const lh = new Uint8Array(30 + nameBytes.length);
+    const lhv = new DataView(lh.buffer);
+    lhv.setUint32(0, 0x04034b50, true);
+    lhv.setUint16(4, 20, true);
+    lhv.setUint16(8, entry.method, true);
+    lhv.setUint32(18, entry.data.byteLength, true);
+    lhv.setUint32(22, uncompressedSize, true);
+    lhv.setUint16(26, nameBytes.length, true);
+    lh.set(nameBytes, 30);
+    localParts.push(lh, entry.data);
+
+    const cd = new Uint8Array(46 + nameBytes.length);
+    const cdv = new DataView(cd.buffer);
+    cdv.setUint32(0, 0x02014b50, true);
+    cdv.setUint16(4, 20, true);
+    cdv.setUint16(6, 20, true);
+    cdv.setUint16(10, entry.method, true);
+    cdv.setUint32(20, entry.data.byteLength, true);
+    cdv.setUint32(24, uncompressedSize, true);
+    cdv.setUint16(28, nameBytes.length, true);
+    cdv.setUint32(42, offset, true);
+    cd.set(nameBytes, 46);
+    centralParts.push(cd);
+
+    offset += lh.length + entry.data.byteLength;
+  }
+
+  const cdOffset = offset;
+  const cdSize = centralParts.reduce((sum, p) => sum + p.length, 0);
+  const eocd = new Uint8Array(22);
+  const eocdv = new DataView(eocd.buffer);
+  eocdv.setUint32(0, 0x06054b50, true);
+  eocdv.setUint16(8, overrideEntryCount ?? entries.length, true);
+  eocdv.setUint16(10, overrideEntryCount ?? entries.length, true);
+  eocdv.setUint32(12, cdSize, true);
+  eocdv.setUint32(16, cdOffset, true);
+
+  const totalLen = offset + cdSize + eocd.length;
+  const out = new Uint8Array(totalLen);
+  let ptr = 0;
+  for (const part of [...localParts, ...centralParts, eocd]) {
+    out.set(part, ptr);
+    ptr += part.length;
+  }
+  return out.buffer;
+}
 
 test('CSV parser handles quoted commas, escaped quotes, and CRLF newlines', () => {
   const csv = [
@@ -83,4 +175,66 @@ test('JSON staged import flags existing pack duplicates', async () => {
   assert.equal(staged.validQuestions.length, 1);
   assert.equal(staged.duplicateRows.length, 1);
   assert.equal(staged.invalidRows.length, 0);
+});
+
+test('XLSX importer rejects archives exceeding max ZIP entry count', async () => {
+  const zip = buildSyntheticZip(
+    [{ name: 'xl/worksheets/sheet1.xml', data: new Uint8Array([65]), method: 0 }],
+    MAX_XLSX_ZIP_ENTRIES + 1,
+  );
+  await assert.rejects(
+    () => stageQuestionFileImport({ fileName: 'too-many-entries.xlsx', arrayBuffer: zip }),
+    /exceeding the 256-entry safety limit/,
+  );
+});
+
+test('XLSX importer aborts high-ratio deflate ZIP bombs even with spoofed small header size', async () => {
+  // 13 MiB of zeros compresses to ~13 KB via deflate-raw, exceeding the 12 MiB per-entry cap
+  const bombPayload = new Uint8Array(13 * 1024 * 1024);
+  const compressed = await deflateRaw(bombPayload);
+  assert.ok(compressed.byteLength < 64 * 1024, 'Compressed bomb is tiny on disk');
+
+  const bombZip = buildSyntheticZip([
+    {
+      name: 'xl/worksheets/sheet1.xml',
+      data: compressed,
+      method: 8,
+      declaredUncompressedSize: 128, // Spoofed small header to verify streaming cap
+    },
+  ]);
+
+  await assert.rejects(
+    () => stageQuestionFileImport({ fileName: 'bomb.xlsx', arrayBuffer: bombZip }),
+    /decompressed size limit/,
+  );
+});
+
+test('XLSX importer rejects truncated, malformed, and oversized input buffers gracefully', async () => {
+  await assert.rejects(
+    () => stageQuestionFileImport({ fileName: 'empty.xlsx', arrayBuffer: new ArrayBuffer(0) }),
+    /file is empty/,
+  );
+
+  await assert.rejects(
+    () => stageQuestionFileImport({ fileName: 'short.xlsx', arrayBuffer: new ArrayBuffer(10) }),
+    /truncated/,
+  );
+
+  await assert.rejects(
+    () =>
+      stageQuestionFileImport({
+        fileName: 'huge.xlsx',
+        arrayBuffer: new ArrayBuffer(MAX_XLSX_FILE_BYTES + 1),
+      }),
+    /file size limit/,
+  );
+
+  await assert.rejects(
+    () =>
+      stageQuestionFileImport({
+        fileName: 'garbage.xlsx',
+        arrayBuffer: new Uint8Array(64).buffer,
+      }),
+    /missing ZIP directory/,
+  );
 });

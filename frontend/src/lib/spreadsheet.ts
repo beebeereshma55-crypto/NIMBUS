@@ -170,21 +170,54 @@ function columnIndexToLetters(index: number): string {
   return result;
 }
 
-async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
+export const MAX_XLSX_FILE_BYTES = 4 * 1024 * 1024; // 4 MiB compressed input limit
+export const MAX_XLSX_ZIP_ENTRIES = 256;
+export const MAX_XLSX_ENTRY_UNCOMPRESSED_BYTES = 12 * 1024 * 1024; // 12 MiB per XML entry
+export const MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES = 16 * 1024 * 1024; // 16 MiB total extracted archive
+
+async function inflateRawBytes(
+  compressed: Uint8Array,
+  maxBytes: number,
+  entryName: string,
+): Promise<Uint8Array> {
   const ds = new DecompressionStream('deflate-raw');
   const writer = ds.writable.getWriter();
   const payload = new Uint8Array(compressed.byteLength);
   payload.set(compressed);
-  void writer.write(payload).then(() => writer.close());
+
+  const writePromise = writer
+    .write(payload)
+    .then(() => writer.close())
+    .catch(() => {
+      // Aborted or errored stream is surfaced on the readable side below.
+    });
+
   const reader = ds.readable.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
-  for (;;) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.byteLength;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        await reader.cancel('Decompressed entry exceeded safety limit').catch(() => undefined);
+        await writer.abort('Decompressed entry exceeded safety limit').catch(() => undefined);
+        throw new Error(
+          `XLSX entry "${entryName}" exceeds the ${Math.round(MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES / (1024 * 1024))} MB decompressed size limit.`,
+        );
+      }
+      chunks.push(value);
+    }
+  } catch (err) {
+    if (err instanceof Error && err.message.includes('decompressed size limit')) {
+      throw err;
+    }
+    throw new Error(`Malformed or corrupted XLSX archive: failed to decompress "${entryName}".`);
+  } finally {
+    await writePromise;
   }
+
   const merged = new Uint8Array(total);
   let offset = 0;
   for (const chunk of chunks) {
@@ -195,6 +228,18 @@ async function inflateRawBytes(compressed: Uint8Array): Promise<Uint8Array> {
 }
 
 async function unzipEntries(buffer: ArrayBuffer): Promise<Map<string, Uint8Array>> {
+  if (buffer.byteLength === 0) {
+    throw new Error('Invalid XLSX archive: file is empty.');
+  }
+  if (buffer.byteLength > MAX_XLSX_FILE_BYTES) {
+    throw new Error(
+      `XLSX archive exceeds the ${Math.round(MAX_XLSX_FILE_BYTES / (1024 * 1024))} MB file size limit.`,
+    );
+  }
+  if (buffer.byteLength < 22) {
+    throw new Error('Invalid XLSX archive: file is truncated.');
+  }
+
   const bytes = new Uint8Array(buffer);
   const view = new DataView(buffer);
   const decoder = new TextDecoder();
@@ -213,32 +258,91 @@ async function unzipEntries(buffer: ArrayBuffer): Promise<Map<string, Uint8Array
   }
 
   const entryCount = view.getUint16(eocdOffset + 10, true);
+  if (entryCount === 0) {
+    throw new Error('Invalid XLSX archive: archive contains no entries.');
+  }
+  if (entryCount > MAX_XLSX_ZIP_ENTRIES) {
+    throw new Error(
+      `XLSX archive contains ${entryCount} entries, exceeding the ${MAX_XLSX_ZIP_ENTRIES}-entry safety limit.`,
+    );
+  }
+
+  const cdSize = view.getUint32(eocdOffset + 12, true);
   const cdOffset = view.getUint32(eocdOffset + 16, true);
+  if (cdOffset >= bytes.length || cdOffset + cdSize > bytes.length) {
+    throw new Error('Corrupted XLSX archive: ZIP central directory offset is out of bounds.');
+  }
+
   const entries = new Map<string, Uint8Array>();
+  let totalDecompressedBytes = 0;
 
   let ptr = cdOffset;
   for (let i = 0; i < entryCount; i++) {
+    if (ptr + 46 > bytes.length) {
+      throw new Error('Corrupted XLSX archive: truncated ZIP central directory entry.');
+    }
     if (view.getUint32(ptr, true) !== 0x02014b50) {
       throw new Error('Corrupted XLSX ZIP central directory.');
     }
     const method = view.getUint16(ptr + 10, true);
     const compressedSize = view.getUint32(ptr + 20, true);
+    const declaredUncompressedSize = view.getUint32(ptr + 24, true);
     const nameLen = view.getUint16(ptr + 28, true);
     const extraLen = view.getUint16(ptr + 30, true);
     const commentLen = view.getUint16(ptr + 32, true);
     const localHeaderOffset = view.getUint32(ptr + 42, true);
+
+    if (ptr + 46 + nameLen + extraLen + commentLen > bytes.length) {
+      throw new Error('Corrupted XLSX archive: ZIP entry metadata exceeds archive bounds.');
+    }
     const name = decoder.decode(bytes.subarray(ptr + 46, ptr + 46 + nameLen));
     ptr += 46 + nameLen + extraLen + commentLen;
 
+    if (declaredUncompressedSize > MAX_XLSX_ENTRY_UNCOMPRESSED_BYTES) {
+      throw new Error(
+        `XLSX entry "${name}" declares ${Math.round(declaredUncompressedSize / (1024 * 1024))} MB uncompressed, exceeding the ${Math.round(MAX_XLSX_ENTRY_UNCOMPRESSED_BYTES / (1024 * 1024))} MB entry limit.`,
+      );
+    }
+    if (totalDecompressedBytes + declaredUncompressedSize > MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES) {
+      throw new Error(
+        `XLSX archive exceeds the ${Math.round(MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES / (1024 * 1024))} MB total decompressed size limit.`,
+      );
+    }
+
+    if (localHeaderOffset + 30 > bytes.length) {
+      throw new Error(`Corrupted XLSX archive: invalid local header offset for "${name}".`);
+    }
+    if (view.getUint32(localHeaderOffset, true) !== 0x04034b50) {
+      throw new Error(`Corrupted XLSX archive: invalid local file header for "${name}".`);
+    }
     const localNameLen = view.getUint16(localHeaderOffset + 26, true);
     const localExtraLen = view.getUint16(localHeaderOffset + 28, true);
     const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    if (dataStart > bytes.length || dataStart + compressedSize > bytes.length) {
+      throw new Error(`Corrupted XLSX archive: compressed data out of bounds for "${name}".`);
+    }
+
     const rawSlice = bytes.subarray(dataStart, dataStart + compressedSize);
+    const remainingBudget = MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES - totalDecompressedBytes;
+    const entryBudget = Math.min(MAX_XLSX_ENTRY_UNCOMPRESSED_BYTES, remainingBudget);
 
     if (method === 0) {
+      if (rawSlice.byteLength > entryBudget) {
+        throw new Error(
+          `XLSX archive exceeds the ${Math.round(MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES / (1024 * 1024))} MB total decompressed size limit.`,
+        );
+      }
+      totalDecompressedBytes += rawSlice.byteLength;
       entries.set(name, rawSlice);
     } else if (method === 8) {
-      entries.set(name, await inflateRawBytes(rawSlice));
+      const inflated = await inflateRawBytes(rawSlice, entryBudget, name);
+      totalDecompressedBytes += inflated.byteLength;
+      if (totalDecompressedBytes > MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES) {
+        throw new Error(
+          `XLSX archive exceeds the ${Math.round(MAX_XLSX_TOTAL_UNCOMPRESSED_BYTES / (1024 * 1024))} MB total decompressed size limit.`,
+        );
+      }
+      entries.set(name, inflated);
     }
   }
   return entries;

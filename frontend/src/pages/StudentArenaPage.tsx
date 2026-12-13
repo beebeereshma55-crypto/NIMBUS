@@ -17,6 +17,7 @@ import {
 } from 'lucide-react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { LeaderboardTable } from '../components/arena/LeaderboardTable';
+import { StudentQuestionTimerHeader } from '../components/arena/QuestionCountdown';
 import { TugOfWarRope3D } from '../components/arena/TugOfWarRope3D';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
@@ -35,6 +36,7 @@ import type {
   LeaderboardEntry,
   PublicParticipant,
   PublicQuestion,
+  ServerReconnectSnapshot,
   ServerWsMessage,
   TugLiveState,
 } from '../contracts/ws';
@@ -42,17 +44,19 @@ import { usePreferences } from '../hooks/usePreferences';
 import { useRealtimeConnection } from '../hooks/useRealtimeConnection';
 import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import {
+  canStudentChangeAnswer,
   formatDurationMs,
   formatMatchStatus,
   formatRevealPolicy,
   formatScoreMilli,
 } from '../lib/match-rules';
-import type { RealtimeCredential, RealtimeStatus } from '../lib/realtime-client';
+import type { FatalWsAuthError, RealtimeCredential, RealtimeStatus } from '../lib/realtime-client';
 import { serverClock } from '../lib/server-clock';
 import { soundEffects } from '../lib/sound-effects';
 import {
   clearStudentSession,
-  loadStudentSession,
+  loadStudentSessionWithStatus,
+  mapReconnectResponseToStudentSession,
   saveStudentSession,
   type StoredStudentSession,
 } from '../lib/student-session';
@@ -84,19 +88,25 @@ function mapConnectionHealth(status: RealtimeStatus): ConnectionHealthState {
 
 export function StudentArenaPage() {
   const [searchParams, setSearchParams] = useSearchParams();
-  const { soundEnabled } = usePreferences();
+  const { soundEnabled, reducedMotion } = usePreferences();
   const api = useMemo(() => new NimbusApiClient(), []);
 
   // Entry form state
   const initialMatchParam = searchParams.get('matchId')?.trim() ?? '';
+  const initialSessionLookup = useMemo(
+    () => (initialMatchParam ? loadStudentSessionWithStatus(initialMatchParam) : { status: 'missing' as const }),
+    // Run once for initial mount URL param
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [],
+  );
   const [matchId, setMatchId] = useState(initialMatchParam);
   const [displayName, setDisplayName] = useState('');
   const [studentId, setStudentId] = useState('');
   const [teamId, setTeamId] = useState<'A' | 'B'>('A');
   const [previewMatch, setPreviewMatch] = useState<PublicMatchStatusResponse | null>(null);
   const [checkingMatch, setCheckingMatch] = useState(false);
-  const [savedSession, setSavedSession] = useState<StoredStudentSession | null>(() =>
-    initialMatchParam ? loadStudentSession(initialMatchParam) : null,
+  const [savedSession, setSavedSession] = useState<StoredStudentSession | null>(
+    initialSessionLookup.status === 'valid' ? initialSessionLookup.session : null,
   );
 
   // Active session & live match state
@@ -105,6 +115,9 @@ export function StudentArenaPage() {
   const [matchTitle, setMatchTitle] = useState('');
   const [gameType, setGameType] = useState<GameType | null>(null);
   const [gameMode, setGameMode] = useState<GameMode>('COMPETITION');
+  const [serverAllowAnswerChange, setServerAllowAnswerChange] = useState<boolean | undefined>(
+    undefined,
+  );
   const [revealPolicy, setRevealPolicy] = useState<ResultRevealPolicy>('AFTER_ADMIN_PUBLISH');
   const [matchStatus, setMatchStatus] = useState<MatchStatus>('LOBBY');
   const [interruptedReason, setInterruptedReason] = useState<string | null>(null);
@@ -120,7 +133,7 @@ export function StudentArenaPage() {
   const [participantCompleted, setParticipantCompleted] = useState(false);
   const [deadlineAtMs, setDeadlineAtMs] = useState<number | null>(null);
   const [roundDurationSec, setRoundDurationSec] = useState<number>(60);
-  const [nowMs, setNowMs] = useState(() => serverClock.now());
+  const [isDeadlineExpired, setIsDeadlineExpired] = useState(false);
   const [selectedOption, setSelectedOption] = useState('');
   const [submittingAnswer, setSubmittingAnswer] = useState(false);
   const [accepted, setAccepted] = useState<AcceptedAnswerState | null>(null);
@@ -137,16 +150,29 @@ export function StudentArenaPage() {
 
   // Form / UI feedback
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState('');
+  const [error, setError] = useState(
+    initialSessionLookup.status === 'expired'
+      ? 'Your previous session for this match expired. Join again if the waiting room is open.'
+      : '',
+  );
+  const [fatalSessionBanner, setFatalSessionBanner] = useState<string | null>(null);
 
-  const lastTickSecRef = useRef<number | null>(null);
   const tugAdvanceTimerRef = useRef<number | null>(null);
+  const autoResumeAttemptedRef = useRef(false);
 
-  // Auto-lookup public status when matchId arrives via share link / QR
+  // Lookup stored session when matchId changes in entry form
   useEffect(() => {
     const trimmed = matchId.trim();
     if (trimmed.length >= 4) {
-      setSavedSession(loadStudentSession(trimmed));
+      const lookup = loadStudentSessionWithStatus(trimmed);
+      if (lookup.status === 'valid') {
+        setSavedSession(lookup.session);
+      } else {
+        setSavedSession(null);
+        if (lookup.status === 'expired') {
+          setError('Your previous session for this match expired. Join again if the waiting room is open.');
+        }
+      }
     } else {
       setSavedSession(null);
       setPreviewMatch(null);
@@ -189,9 +215,58 @@ export function StudentArenaPage() {
     };
   }, []);
 
+  const applyReconnectSnapshot = useCallback(
+    (snapshot: ServerReconnectSnapshot, resolvedGameType: GameType | null) => {
+      serverClock.synchronize(snapshot.serverNowMs);
+      setMatchStatus(snapshot.matchStatus);
+      setInterruptedReason(snapshot.interruptedReason);
+      setResultsPublished(snapshot.resultsPublished);
+      setQuestion(snapshot.currentQuestion);
+      setLeaderboard(snapshot.leaderboard);
+      if (snapshot.tugState) setTugState(snapshot.tugState);
+      if (snapshot.myParticipant) {
+        setMyParticipant(snapshot.myParticipant);
+        if (snapshot.myParticipant.displayName) {
+          setDisplayName(snapshot.myParticipant.displayName);
+        }
+      }
+      if (snapshot.currentQuestion) {
+        setQuestionIndex(snapshot.currentQuestion.questionIndex);
+        setRoundDurationSec(snapshot.currentQuestion.timeLimitSec);
+        setParticipantCompleted(false);
+      } else if (snapshot.matchStatus === 'IN_PROGRESS' && resolvedGameType === 'TUG_OF_WAR') {
+        setParticipantCompleted(true);
+      }
+      if (snapshot.activeRound && snapshot.activeRound.roundStatus === 'ACTIVE') {
+        setDeadlineAtMs(snapshot.activeRound.deadlineAtMs);
+        setIsDeadlineExpired(
+          snapshot.activeRound.deadlineAtMs !== null && snapshot.activeRound.remainingMs === 0,
+        );
+      } else {
+        setDeadlineAtMs(null);
+        setIsDeadlineExpired(false);
+      }
+      if (snapshot.myAcceptedAnswerForActiveRound) {
+        setAccepted({
+          questionId: snapshot.myAcceptedAnswerForActiveRound.questionId,
+          selectedOptionId: snapshot.myAcceptedAnswerForActiveRound.selectedOptionId,
+          isCorrect: snapshot.myAcceptedAnswerForActiveRound.isCorrect,
+          scoreDeltaMilli: snapshot.myAcceptedAnswerForActiveRound.scoreDeltaMilli,
+          answerDurationMs: snapshot.myAcceptedAnswerForActiveRound.answerDurationMs,
+        });
+        setSelectedOption(snapshot.myAcceptedAnswerForActiveRound.selectedOptionId);
+      } else {
+        setAccepted(null);
+        setSelectedOption('');
+      }
+    },
+    [],
+  );
+
   const handleWsMessage = useCallback(
     (msg: ServerWsMessage) => {
       if (msg.type === 'auth.validated' && joined) {
+        setFatalSessionBanner(null);
         saveStudentSession({
           matchId: joined.matchId,
           participantId: joined.participantId,
@@ -244,6 +319,7 @@ export function StudentArenaPage() {
         setQuestionIndex(msg.question.questionIndex);
         setRoundDurationSec(msg.question.timeLimitSec);
         setDeadlineAtMs(msg.deadlineAtMs);
+        setIsDeadlineExpired(false);
         setSelectedOption('');
         setSubmittingAnswer(false);
         setAccepted(null);
@@ -253,7 +329,13 @@ export function StudentArenaPage() {
       }
 
       if (msg.type === 'timer.sync') {
-        setDeadlineAtMs(msg.roundStatus === 'ACTIVE' ? msg.deadlineAtMs : null);
+        if (msg.roundStatus === 'ACTIVE' && msg.deadlineAtMs !== null) {
+          setDeadlineAtMs(msg.deadlineAtMs);
+          setIsDeadlineExpired(msg.remainingMs === 0);
+        } else {
+          setDeadlineAtMs(null);
+          setIsDeadlineExpired(msg.roundStatus === 'CLOSED');
+        }
       }
 
       if (msg.type === 'answer.accepted') {
@@ -287,6 +369,7 @@ export function StudentArenaPage() {
             setQuestion(null);
             setAccepted(null);
             setDeadlineAtMs(null);
+            setIsDeadlineExpired(false);
           }, 650);
         } else if (msg.nextQuestion) {
           const upcoming = msg.nextQuestion;
@@ -296,6 +379,7 @@ export function StudentArenaPage() {
             setTugStep((s) => s + 1);
             setRoundDurationSec(upcoming.timeLimitSec);
             setDeadlineAtMs(msg.acceptedAtMs + upcoming.timeLimitSec * 1000);
+            setIsDeadlineExpired(false);
             setSelectedOption('');
             setAccepted(null);
             setAnswerError('');
@@ -317,43 +401,22 @@ export function StudentArenaPage() {
       }
 
       if (msg.type === 'reconnect.snapshot') {
-        setMatchStatus(msg.matchStatus);
-        setInterruptedReason(msg.interruptedReason);
-        setResultsPublished(msg.resultsPublished);
-        setQuestion(msg.currentQuestion);
-        setLeaderboard(msg.leaderboard);
-        if (msg.tugState) setTugState(msg.tugState);
-        if (msg.myParticipant) setMyParticipant(msg.myParticipant);
-        if (msg.currentQuestion) {
-          setQuestionIndex(msg.currentQuestion.questionIndex);
-          setRoundDurationSec(msg.currentQuestion.timeLimitSec);
-          setParticipantCompleted(false);
-        } else if (msg.matchStatus === 'IN_PROGRESS' && gameType === 'TUG_OF_WAR') {
-          setParticipantCompleted(true);
-        }
-        if (msg.activeRound) {
-          setDeadlineAtMs(
-            msg.activeRound.roundStatus === 'ACTIVE' ? msg.activeRound.deadlineAtMs : null,
-          );
-        } else {
-          setDeadlineAtMs(null);
-        }
-        if (msg.myAcceptedAnswerForActiveRound) {
-          setAccepted({
-            questionId: msg.myAcceptedAnswerForActiveRound.questionId,
-            selectedOptionId: msg.myAcceptedAnswerForActiveRound.selectedOptionId,
-            isCorrect: msg.myAcceptedAnswerForActiveRound.isCorrect,
-            scoreDeltaMilli: msg.myAcceptedAnswerForActiveRound.scoreDeltaMilli,
-            answerDurationMs: msg.myAcceptedAnswerForActiveRound.answerDurationMs,
-          });
-          setSelectedOption(msg.myAcceptedAnswerForActiveRound.selectedOptionId);
-        } else {
-          setAccepted(null);
-          setSelectedOption('');
-        }
+        applyReconnectSnapshot(msg, gameType);
       }
     },
-    [displayName, gameType, joined, soundEnabled],
+    [applyReconnectSnapshot, displayName, gameType, joined, soundEnabled],
+  );
+
+  const handleFatalWsAuth = useCallback(
+    (detail: FatalWsAuthError) => {
+      if (joined) {
+        clearStudentSession(joined.matchId);
+      }
+      setSavedSession(null);
+      setCredential(null);
+      setFatalSessionBanner(detail.message);
+    },
+    [joined],
   );
 
   const realtime = useRealtimeConnection({
@@ -361,37 +424,20 @@ export function StudentArenaPage() {
     credential,
     onMessage: handleWsMessage,
     onCredential: setCredential,
+    onFatalAuthError: handleFatalWsAuth,
   });
 
-  // Server-clock synced countdown ticker (200ms cadence for smooth bar & exact seconds)
-  useEffect(() => {
-    const id = window.setInterval(() => {
-      setNowMs(serverClock.now());
-    }, 200);
-    return () => window.clearInterval(id);
+  const handleDeadlineExpired = useCallback(() => {
+    setIsDeadlineExpired(true);
   }, []);
 
-  const remainingMs = deadlineAtMs !== null ? Math.max(0, deadlineAtMs - nowMs) : null;
-  const remainingSec = remainingMs !== null ? Math.ceil(remainingMs / 1000) : null;
-
-  // Subtle countdown tick cue in final 5 seconds when active and unanswered
-  useEffect(() => {
-    if (
-      matchStatus === 'IN_PROGRESS' &&
-      question &&
-      !accepted &&
-      remainingSec !== null &&
-      remainingSec > 0 &&
-      remainingSec <= 5
-    ) {
-      if (lastTickSecRef.current !== remainingSec) {
-        lastTickSecRef.current = remainingSec;
-        soundEffects.tick(soundEnabled);
-      }
-    } else {
-      lastTickSecRef.current = null;
-    }
-  }, [accepted, matchStatus, question, remainingSec, soundEnabled]);
+  const allowAnswerChangeActive = canStudentChangeAnswer({
+    gameType,
+    mode: gameMode,
+    matchStatus,
+    serverAllowAnswerChange,
+    isDeadlineExpired,
+  });
 
   // Best-effort visibility change logging — NEVER auto-submits answers (AGENTS.md)
   useEffect(() => {
@@ -414,14 +460,19 @@ export function StudentArenaPage() {
       if (
         !joined ||
         !question ||
-        accepted ||
         submittingAnswer ||
         matchStatus !== 'IN_PROGRESS' ||
         realtime.status !== 'connected'
       ) {
         return;
       }
-      if (deadlineAtMs !== null && serverClock.remainingMs(deadlineAtMs) === 0) {
+      if (accepted) {
+        if (!allowAnswerChangeActive || accepted.selectedOptionId === optionId) {
+          return;
+        }
+      }
+      if (isDeadlineExpired || (deadlineAtMs !== null && serverClock.remainingMs(deadlineAtMs) === 0)) {
+        setIsDeadlineExpired(true);
         setAnswerError('The question deadline has passed.');
         return;
       }
@@ -443,12 +494,24 @@ export function StudentArenaPage() {
         setAnswerError('Answer could not be transmitted. Check your connection and try again.');
       }
     },
-    [accepted, deadlineAtMs, joined, matchStatus, question, realtime, soundEnabled, submittingAnswer],
+    [
+      accepted,
+      allowAnswerChangeActive,
+      deadlineAtMs,
+      isDeadlineExpired,
+      joined,
+      matchStatus,
+      question,
+      realtime,
+      soundEnabled,
+      submittingAnswer,
+    ],
   );
 
   // Keyboard shortcuts (1–8) for desktop accessibility during live questions
   useEffect(() => {
-    if (!question || matchStatus !== 'IN_PROGRESS' || accepted || submittingAnswer) return;
+    if (!question || matchStatus !== 'IN_PROGRESS' || submittingAnswer || isDeadlineExpired) return;
+    if (accepted && !allowAnswerChangeActive) return;
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const idx = Number(e.key) - 1;
@@ -459,7 +522,15 @@ export function StudentArenaPage() {
     };
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
-  }, [accepted, matchStatus, question, submitAnswer, submittingAnswer]);
+  }, [
+    accepted,
+    allowAnswerChangeActive,
+    isDeadlineExpired,
+    matchStatus,
+    question,
+    submitAnswer,
+    submittingAnswer,
+  ]);
 
   async function handleJoin(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -487,9 +558,13 @@ export function StudentArenaPage() {
       setMatchTitle(status.title);
       setGameType(status.gameType);
       setGameMode(status.mode);
+      setServerAllowAnswerChange(
+        status.allowAnswerChange ?? status.customConfig?.allowAnswerChange,
+      );
       setRevealPolicy(status.resultRevealPolicy);
       setQuestionCount(status.questionCount);
       setResultsPublished(status.resultsPublished);
+      setFatalSessionBanner(null);
 
       if (status.status !== 'LOBBY' && status.status !== 'CREATED') {
         throw new Error(
@@ -529,45 +604,69 @@ export function StudentArenaPage() {
     }
   }
 
-  async function handleResumeSavedSession() {
-    if (!savedSession) return;
-    setBusy(true);
-    setError('');
-    try {
-      const status = await api.publicMatchStatus(savedSession.matchId);
-      const reconnected = await api.reconnectMatch(
-        savedSession.matchId,
-        savedSession.reconnectToken,
-      );
-      setMatchTitle(status.title);
-      setGameType(status.gameType);
-      setGameMode(status.mode);
-      setRevealPolicy(status.resultRevealPolicy);
-      setQuestionCount(status.questionCount);
-      setDisplayName(savedSession.displayName);
-      setMatchStatus(status.status);
-      setResultsPublished(status.resultsPublished);
-      saveStudentSession({
-        matchId: reconnected.matchId,
-        participantId: reconnected.participantId,
-        displayName: savedSession.displayName,
-        teamId: reconnected.teamId,
-        reconnectToken: reconnected.reconnectToken,
-        reconnectTokenExpiresAtMs: reconnected.reconnectTokenExpiresAtMs,
-      });
-      setJoined(reconnected);
-      setCredential({ type: 'session', token: reconnected.sessionToken });
-    } catch (err) {
-      clearStudentSession(savedSession.matchId);
-      setSavedSession(null);
-      setError(
-        err instanceof ApiClientError
-          ? `Session expired or revoked: ${err.message}`
-          : 'Could not resume your previous session. Please join again if the lobby is open.',
-      );
-    } finally {
-      setBusy(false);
+  const resumeSession = useCallback(
+    async (sessionToResume: StoredStudentSession) => {
+      setBusy(true);
+      setError('');
+      setFatalSessionBanner(null);
+      try {
+        const status = await api.publicMatchStatus(sessionToResume.matchId);
+        const reconnected = await api.reconnectMatch(
+          sessionToResume.matchId,
+          sessionToResume.reconnectToken,
+        );
+        const restored = mapReconnectResponseToStudentSession(
+          reconnected,
+          sessionToResume.displayName,
+        );
+
+        setPreviewMatch(status);
+        setMatchTitle(status.title);
+        setGameType(status.gameType);
+        setGameMode(status.mode);
+        setServerAllowAnswerChange(
+          status.allowAnswerChange ?? status.customConfig?.allowAnswerChange,
+        );
+        setRevealPolicy(status.resultRevealPolicy);
+        setQuestionCount(status.questionCount);
+        setDisplayName(restored.displayName);
+        setResultsPublished(status.resultsPublished);
+
+        saveStudentSession(restored.stored);
+        setSavedSession(restored.stored);
+        setSearchParams({ matchId: restored.joined.matchId }, { replace: true });
+        setJoined(restored.joined);
+        applyReconnectSnapshot(restored.snapshot, status.gameType);
+        setCredential({ type: 'session', token: restored.joined.sessionToken });
+      } catch (err) {
+        clearStudentSession(sessionToResume.matchId);
+        setSavedSession(null);
+        setError(
+          err instanceof ApiClientError
+            ? `Session expired or revoked: ${err.message}`
+            : err instanceof Error
+              ? err.message
+              : 'Could not resume your previous session. Please join again if the lobby is open.',
+        );
+      } finally {
+        setBusy(false);
+      }
+    },
+    [api, applyReconnectSnapshot, setSearchParams],
+  );
+
+  // Automatically restore an active student session after a page refresh when ?matchId= matches
+  useEffect(() => {
+    if (autoResumeAttemptedRef.current || joined) return;
+    if (initialMatchParam && initialSessionLookup.status === 'valid') {
+      autoResumeAttemptedRef.current = true;
+      void resumeSession(initialSessionLookup.session);
     }
+  }, [initialMatchParam, initialSessionLookup, joined, resumeSession]);
+
+  function handleResumeSavedSession() {
+    if (!savedSession) return;
+    void resumeSession(savedSession);
   }
 
   function toggleReady() {
@@ -590,6 +689,7 @@ export function StudentArenaPage() {
     realtime.disconnect();
     if (joined) clearStudentSession(joined.matchId);
     setJoined(null);
+    setSavedSession(null);
     setCredential(null);
     setQuestion(null);
     setAccepted(null);
@@ -600,14 +700,12 @@ export function StudentArenaPage() {
     setIsReady(false);
     setParticipantCompleted(false);
     setLastFeedback(null);
+    setFatalSessionBanner(null);
+    setIsDeadlineExpired(false);
+    setServerAllowAnswerChange(undefined);
   }
 
   const myRank = leaderboard.find((e) => e.participantId === joined?.participantId);
-  const timerPercent =
-    remainingMs !== null && roundDurationSec > 0
-      ? Math.max(0, Math.min(100, (remainingMs / (roundDurationSec * 1000)) * 100))
-      : 0;
-  const isTimerUrgent = remainingSec !== null && remainingSec <= 10;
 
   return (
     <AppShell>
@@ -875,8 +973,21 @@ export function StudentArenaPage() {
               </div>
             </section>
 
-            {/* Reconnection Alert Banner */}
-            {realtime.status === 'reconnecting' || realtime.status === 'closed' ? (
+            {/* Fatal Session / Reconnection Alert Banner */}
+            {fatalSessionBanner ? (
+              <div
+                role="alert"
+                className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-rose-400/45 bg-rose-500/12 px-5 py-4 text-sm text-rose-100"
+              >
+                <div className="flex items-start gap-2.5">
+                  <AlertCircle className="mt-0.5 h-4 w-4 shrink-0 text-rose-300" />
+                  <span>{fatalSessionBanner}</span>
+                </div>
+                <Button size="sm" variant="secondary" onClick={leaveArena}>
+                  Return to Join Screen
+                </Button>
+              </div>
+            ) : realtime.status === 'reconnecting' || realtime.status === 'closed' ? (
               <div
                 role="status"
                 className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-amber-400/35 bg-amber-500/10 px-5 py-3.5 text-sm text-amber-100"
@@ -1011,6 +1122,20 @@ export function StudentArenaPage() {
                     myParticipantId={joined.participantId}
                     matchStatus={matchStatus}
                   />
+                ) : gameType === 'TUG_OF_WAR' && matchStatus === 'IN_PROGRESS' ? (
+                  <div
+                    role="status"
+                    className="surface-panel flex flex-wrap items-center justify-between gap-3 rounded-2xl px-5 py-3.5 text-xs text-slate-300"
+                  >
+                    <span className="flex items-center gap-2">
+                      <Swords className="h-4 w-4 shrink-0 text-cyan-300" />
+                      <span>
+                        Live Tug of War rope is broadcast on the Host &amp; Projector screen. Student
+                        rope and team totals are held under{' '}
+                        <strong className="text-white">{formatRevealPolicy(revealPolicy)}</strong>.
+                      </span>
+                    </span>
+                  </div>
                 ) : null}
 
                 {/* ACTIVE QUESTION PANEL */}
@@ -1019,53 +1144,22 @@ export function StudentArenaPage() {
                     aria-label="Active question"
                     className="surface-panel overflow-hidden rounded-3xl"
                   >
-                    {/* Authoritative Countdown Progress Bar */}
-                    {remainingSec !== null ? (
-                      <div className="h-1.5 w-full bg-slate-800/90">
-                        <div
-                          className={[
-                            'h-full transition-all duration-200',
-                            isTimerUrgent ? 'bg-rose-400' : 'bg-cyan-400',
-                          ].join(' ')}
-                          style={{ width: `${timerPercent}%` }}
-                        />
-                      </div>
-                    ) : null}
+                    {/* Isolated Memoized Countdown Bar & Badge (no full-page 5Hz re-renders) */}
+                    <StudentQuestionTimerHeader
+                      questionLabel={`Question ${gameType === 'TUG_OF_WAR' ? tugStep : question.questionIndex + 1}`}
+                      pointsSummary={`${question.basePoints} base pts${
+                        gameType === 'LIVE_QUIZ' && gameMode === 'COMPETITION' ? ' + speed bonus' : ''
+                      }`}
+                      deadlineAtMs={deadlineAtMs}
+                      roundDurationSec={roundDurationSec}
+                      active={matchStatus === 'IN_PROGRESS' && deadlineAtMs !== null}
+                      playCountdownTicks={!accepted}
+                      soundEnabled={soundEnabled}
+                      reducedMotion={reducedMotion}
+                      onExpired={handleDeadlineExpired}
+                    />
 
-                    <div className="p-5 sm:p-8">
-                      <div className="flex flex-wrap items-center justify-between gap-3">
-                        <div className="flex items-center gap-2.5 text-xs font-semibold text-cyan-300">
-                          <span>
-                            Question{' '}
-                            {gameType === 'TUG_OF_WAR' ? tugStep : question.questionIndex + 1}
-                          </span>
-                          <span aria-hidden="true" className="text-slate-600">
-                            ·
-                          </span>
-                          <span className="text-slate-400">
-                            {question.basePoints} base pts
-                            {gameType === 'LIVE_QUIZ' && gameMode === 'COMPETITION'
-                              ? ' + speed bonus'
-                              : ''}
-                          </span>
-                        </div>
-
-                        {remainingSec !== null ? (
-                          <div
-                            aria-live="off"
-                            className={[
-                              'inline-flex items-center gap-2 rounded-xl border px-3.5 py-1.5 font-mono text-base font-bold tabular-nums',
-                              isTimerUrgent
-                                ? 'border-rose-400/50 bg-rose-500/15 text-rose-200'
-                                : 'border-slate-700 bg-[#070c1b] text-white',
-                            ].join(' ')}
-                          >
-                            <Clock3 className="h-4 w-4" />
-                            <span>{remainingSec}s</span>
-                          </div>
-                        ) : null}
-                      </div>
-
+                    <div className="px-5 pb-5 sm:px-8 sm:pb-8">
                       <h2 className="mt-6 font-display text-xl font-bold leading-snug text-white sm:text-2xl lg:text-3xl">
                         {question.prompt}
                       </h2>
@@ -1073,7 +1167,9 @@ export function StudentArenaPage() {
                       <div className="mt-7 grid gap-3.5 sm:grid-cols-2">
                         {question.options.map((opt, idx) => {
                           const isSelected = selectedOption === opt.optionId;
-                          const isLocked = Boolean(accepted);
+                          const isLockedForOption = Boolean(accepted)
+                            ? !allowAnswerChangeActive || accepted?.selectedOptionId === opt.optionId
+                            : false;
                           const tileTone =
                             isSelected && accepted?.isCorrect === true
                               ? 'answer-tile-correct text-emerald-50'
@@ -1088,9 +1184,9 @@ export function StudentArenaPage() {
                               key={opt.optionId}
                               type="button"
                               disabled={
-                                isLocked ||
+                                isLockedForOption ||
                                 submittingAnswer ||
-                                remainingSec === 0 ||
+                                isDeadlineExpired ||
                                 realtime.status !== 'connected'
                               }
                               onClick={() => submitAnswer(opt.optionId)}
@@ -1137,6 +1233,9 @@ export function StudentArenaPage() {
                             <span className="inline-flex items-center gap-2 font-medium">
                               <CheckCircle2 className="h-4 w-4 shrink-0" />
                               {lastFeedback.text}
+                              {allowAnswerChangeActive
+                                ? ' You may select another option before the timer ends.'
+                                : ''}
                             </span>
                             <span className="font-mono text-xs opacity-80 tabular-nums">
                               {formatDurationMs(accepted.answerDurationMs)}
@@ -1144,8 +1243,10 @@ export function StudentArenaPage() {
                           </div>
                         ) : (
                           <p className="text-xs text-slate-400">
-                            Select one option (or press keys 1–{question.options.length}). Answers
-                            lock once acknowledged by the server.
+                            Select one option (or press keys 1–{question.options.length}).{' '}
+                            {allowAnswerChangeActive
+                              ? 'Custom Mode allows changing your selection until the server deadline closes.'
+                              : 'Answers lock once acknowledged by the server.'}
                           </p>
                         )}
 
