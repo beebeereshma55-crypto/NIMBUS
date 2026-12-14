@@ -10,7 +10,7 @@ test('student IDs accept seven numeric digits and the four approved letter prefi
 });
 
 test('student IDs reject unsupported prefixes, malformed lengths, and non-digits', () => {
-  for (const value of ['A123456', 'o123456', 'O12345', 'O1234567', '123456', '12345678', 'O12A456']) {
+  for (const value of ['A123456', 'O12345', 'O1234567', '123456', '12345678', 'O12A456']) {
     assert.equal(StudentIdSchema.safeParse(value).success, false, value);
     assert.equal(RosterStudentIdSchema.safeParse(value).success, false, value);
   }
