@@ -3610,6 +3610,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         joinedAtMs: p.joined_at_ms,
         disconnectedAtMs: p.disconnected_at_ms ?? null,
         revoked: Boolean(p.removed_at_ms) || revokedSet.has(p.participant_id),
+        removed: Boolean(p.removed_at_ms),
       };
     });
 
@@ -3631,11 +3632,11 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       rejectedAttempts,
       summary: {
         total: participants.length,
-        connected: participants.filter((p) => p.connected && !p.removed_at_ms).length,
+        connected: participants.filter((p) => p.connected && !p.removed).length,
         disconnected: participants.filter((p) => !p.connected && !p.revoked).length,
         revoked: participants.filter((p) => p.revoked).length,
-        teamA: participants.filter((p) => p.teamId === 'A' && !p.removed_at_ms).length,
-        teamB: participants.filter((p) => p.teamId === 'B' && !p.removed_at_ms).length,
+        teamA: participants.filter((p) => p.teamId === 'A' && !p.removed).length,
+        teamB: participants.filter((p) => p.teamId === 'B' && !p.removed).length,
       },
     };
   }
