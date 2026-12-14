@@ -15,6 +15,7 @@ export const StudentIdSchema = z
 export const RosterStudentIdSchema = z
   .string()
   .trim()
+  .toUpperCase()
   .regex(
     /^(?:\d{7}|[ONSR]\d{6})$/,
     'Student ID must be 7 digits or O/N/S/R followed by 6 digits',
