@@ -1,13 +1,13 @@
 import { z } from 'zod';
 
 export const SafeIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/);
-export const StudentIdSchema = z.string().regex(/^\d{7}$/, 'studentId must be exactly 7 numeric digits');
+export const StudentIdSchema = z.string().trim().regex(/^(?:\\d{7}|[ONSR]\\d{6})$/, 'Student ID must be 7 digits or O/N/S/R followed by 6 digits');
 export const RosterStudentIdSchema = z
   .string()
   .trim()
   .regex(
     /^(\d{7}|[A-Za-z]\d{6})$/,
-    'Student ID must be 7 numeric digits or an authorized 7-character campus ID (e.g., O220321)',
+    'Student ID must be 7 digits or O/N/S/R followed by 6 digits',
   );
 
 export const AuthorizedRosterEntrySchema = z.object({
