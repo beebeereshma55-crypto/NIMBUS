@@ -17,6 +17,7 @@ import {
   importStudents,
   searchStudentsWithMeta,
   setStudentActiveStatus,
+  updateStudentDetails,
   type StudentRegistryEntry,
 } from './student-registry';
 import {
@@ -567,6 +568,30 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
       }
 
       const studentStatusRoute = /^\/api\/admin\/students\/([^/]+)$/.exec(path);
+      if (studentStatusRoute && request.method === 'PUT') {
+        await requireAdmin(request, env);
+        if (!env.STUDENT_REGISTRY) return errorResponse('STUDENT_REGISTRY_NOT_CONFIGURED', 'The permanent student registry is not provisioned in this environment yet.', 503);
+        const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return errorResponse('VALIDATION_ERROR', 'Student details object is required.', 400);
+        const input = body as Record<string, unknown>;
+        if ('studentId' in input || 'isActive' in input) return errorResponse('VALIDATION_ERROR', 'Student ID and status cannot be changed through the edit form.', 400);
+        if (typeof input.fullName !== 'string') return errorResponse('VALIDATION_ERROR', 'Full name is required.', 400);
+        try {
+          const student = await updateStudentDetails(env, decodeURIComponent(studentStatusRoute[1]), {
+            fullName: input.fullName,
+            ...(typeof input.rollNumber === 'string' ? { rollNumber: input.rollNumber } : {}),
+            ...(typeof input.branch === 'string' ? { branch: input.branch } : {}),
+            ...(typeof input.section === 'string' ? { section: input.section } : {}),
+          });
+          if (!student) return errorResponse('NOT_FOUND', 'Student record not found.', 404);
+          return jsonResponse({ student });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : '';
+          if (message.startsWith('INVALID_STUDENT_')) return errorResponse('VALIDATION_ERROR', message, 400);
+          throw err;
+        }
+      }
+
       if (studentStatusRoute && request.method === 'PATCH') {
         await requireAdmin(request, env);
         if (!env.STUDENT_REGISTRY) {
