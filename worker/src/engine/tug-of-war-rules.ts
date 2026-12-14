@@ -7,7 +7,7 @@ import type {
   TugOfWarTeamSummary,
   WinnerTeamId,
 } from '../archive/types';
-import { OFFICIAL_LIVE_QUIZ_BASE_POINTS, RuleValidationError } from './live-quiz-rules';
+import { RuleValidationError } from './live-quiz-rules';
 import { computeRemainingMs } from './timing';
 import type { CreateMatchPayload, MatchQuestionInput } from './types';
 
@@ -484,12 +484,11 @@ export function shuffleQuestionOrderCrypto<T>(items: readonly T[]): T[] {
 }
 
 /**
- * Server-authoritative Tug of War answer scoring and duration calculation across all 4 profiles:
- * - ACCURACY_ONLY (default): Correct = basePoints * 1000, Wrong = 0
- * - ACCURACY_PLUS_SPEED: Correct = (basePoints + remainingWholeSeconds) * 1000, Wrong = 0
- * - OFFICIAL_PDF: Correct = (500 + remainingWholeSeconds) * 1000, Wrong = 0
- * - ACCURACY_NEGATIVE: Correct = basePoints * 1000, Wrong = -negativeMarkingMilli
- * - Answer duration is bounded non-negative server milliseconds (`[0, timeLimitSec * 1000]`).
+ * Server-authoritative Tug of War scoring.
+ * The Buildathon PDF specifies 500 + remaining seconds for Live Quiz only.
+ * Tug of War earns the question's configured base points for a correct answer;
+ * wrong answers earn zero in the Official PDF profile. Custom profiles remain selectable.
+ * Answer duration is bounded non-negative server milliseconds.
  */
 export function scoreTugOfWarAnswer(params: {
   readonly isCorrect: boolean;
@@ -515,7 +514,9 @@ export function scoreTugOfWarAnswer(params: {
   let scoreDeltaMilli = 0;
   if (params.isCorrect) {
     if (profile === 'OFFICIAL_PDF') {
-      scoreDeltaMilli = (OFFICIAL_LIVE_QUIZ_BASE_POINTS + remainingWholeSeconds) * 1000;
+      // Official Tug of War rule: correct answers earn configured question points.
+      // The 500 + remaining-seconds formula belongs to Official Live Quiz only.
+      scoreDeltaMilli = params.basePoints * 1000;
     } else if (profile === 'ACCURACY_PLUS_SPEED') {
       scoreDeltaMilli = (params.basePoints + remainingWholeSeconds) * 1000;
     } else {
