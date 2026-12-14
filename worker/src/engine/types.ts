@@ -122,6 +122,7 @@ export interface AdminParticipantView extends PublicParticipantView {
   readonly joinedAtMs: number;
   readonly disconnectedAtMs: number | null;
   readonly revoked: boolean;
+  readonly removed: boolean;
 }
 
 export interface RejectedJoinAttemptView {
