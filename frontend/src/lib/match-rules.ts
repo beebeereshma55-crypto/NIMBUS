@@ -113,7 +113,7 @@ export const SCORING_PROFILES: readonly ScoringProfileOption[] = [
     label: 'Accuracy + Speed',
     shortLabel: 'Accuracy + Speed',
     liveQuizSummary: 'Base points plus remaining whole seconds bonus for fast correct answers.',
-    tugOfWarSummary: 'Base points plus speed bonus per correct answer — faster teams pull the rope further.',
+    tugOfWarSummary: 'Configured question base points for each correct answer; answer speed does not change points.',
     supportsNegativeMarking: false,
   },
   {
@@ -121,7 +121,7 @@ export const SCORING_PROFILES: readonly ScoringProfileOption[] = [
     label: 'Official PDF Scoring',
     shortLabel: 'Official PDF',
     liveQuizSummary: '500 base points plus remaining whole seconds for correct answers; 0 for wrong or unanswered.',
-    tugOfWarSummary: '500 base points plus remaining whole seconds per correct answer; drives authoritative rope pull.',
+    tugOfWarSummary: 'Official Tug rule: configured question base points for each correct answer; wrong answers earn 0.',
     supportsNegativeMarking: false,
   },
   {
