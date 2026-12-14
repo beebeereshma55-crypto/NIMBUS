@@ -166,6 +166,8 @@ interface ParticipantRow extends Record<string, unknown> {
   roll_number?: string | null;
   branch?: string | null;
   section?: string | null;
+  removed_at_ms?: number | null;
+  removed_by_admin_id?: string | null;
 }
 
 interface JoinAttemptRow extends Record<string, unknown> {
@@ -439,7 +441,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     const state = this.getMatchStateOrThrow();
     const round = this.getActiveRound();
     const participantCount = this.sql
-      .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM participants')
+      .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM participants WHERE removed_at_ms IS NULL')
       .one().cnt;
     this.sql.exec(
       'INSERT INTO recovery_snapshots (seq, match_status, state_json, created_at_ms) VALUES (?, ?, ?, ?)',
@@ -489,7 +491,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
   private buildPublicParticipants(revealScores: boolean): PublicParticipantView[] {
     const connectedSet = this.reconcileAndGetConnectedPlayers();
     const rows = this.sql
-      .exec<ParticipantRow>('SELECT * FROM participants ORDER BY joined_at_ms ASC')
+      .exec<ParticipantRow>('SELECT * FROM participants WHERE removed_at_ms IS NULL ORDER BY joined_at_ms ASC')
       .toArray();
     return rows.map((p) =>
       toPublicParticipant(p, connectedSet.has(p.participant_id), revealScores),
@@ -500,7 +502,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     const connectedSet = this.reconcileAndGetConnectedPlayers();
     const rows = this.sql
       .exec<ParticipantRow>(
-        'SELECT * FROM participants ORDER BY score_milli DESC, total_answer_time_ms ASC, participant_id ASC',
+        'SELECT * FROM participants WHERE removed_at_ms IS NULL ORDER BY score_milli DESC, total_answer_time_ms ASC, participant_id ASC',
       )
       .toArray();
 
@@ -671,7 +673,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       return sum + q.base_points * 1000;
     }, 0);
     const participants = this.sql
-      .exec<ParticipantRow>('SELECT * FROM participants ORDER BY participant_id ASC')
+      .exec<ParticipantRow>('SELECT * FROM participants WHERE removed_at_ms IS NULL ORDER BY participant_id ASC')
       .toArray();
     const progress = computeTugLiveProgress({
       participants: participants.map((p) => ({
@@ -1657,7 +1659,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         if (freshState.game_type === 'TUG_OF_WAR') {
           const teamCountRow = this.sql
             .exec<{ cnt: number }>(
-              'SELECT COUNT(*) AS cnt FROM participants WHERE team_id = ?',
+              'SELECT COUNT(*) AS cnt FROM participants WHERE team_id = ? AND removed_at_ms IS NULL',
               parsed.data.teamId ?? '',
             )
             .one();
@@ -1933,6 +1935,74 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     return { revokedCount: revokedIds.size, closedSockets };
   }
 
+  public async removeWaitingRoomParticipant(params: {
+    readonly adminId: string;
+    readonly participantId: string;
+  }): Promise<{ readonly removed: boolean; readonly closedSockets: number }> {
+    const state = this.getMatchStateOrThrow();
+    if (state.status !== 'LOBBY') {
+      throw new GameRoomError('INVALID_MATCH_STATE', 'Participants can only be removed while the match is in the waiting room.', 409);
+    }
+    const nowMs = Date.now();
+    const sessions = this.sql.exec<{ session_id: string }>(
+      "SELECT session_id FROM sessions WHERE role = 'PLAYER' AND principal_id = ? AND revoked_at_ms IS NULL",
+      params.participantId,
+    ).toArray();
+    if (this.sql.exec<{ participant_id: string }>(
+      'SELECT participant_id FROM participants WHERE participant_id = ? AND removed_at_ms IS NULL',
+      params.participantId,
+    ).toArray().length === 0) {
+      throw new GameRoomError('NOT_FOUND', 'Active waiting-room participant not found.', 404);
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('UPDATE participants SET removed_at_ms = ?, removed_by_admin_id = ?, ready = 0 WHERE participant_id = ? AND removed_at_ms IS NULL',
+        nowMs, params.adminId, params.participantId);
+      this.sql.exec("UPDATE sessions SET revoked_at_ms = ?, connected = 0 WHERE role = 'PLAYER' AND principal_id = ? AND revoked_at_ms IS NULL",
+        nowMs, params.participantId);
+      const seq = this.appendEventInTx('player.removed', { adminId: params.adminId, participantId: params.participantId }, nowMs);
+      this.broadcastLobbySnapshots(state, seq, true);
+    });
+    let closedSockets = 0;
+    const revokedIds = new Set(sessions.map((s) => s.session_id));
+    for (const ws of this.ctx.getWebSockets()) {
+      const attachment = ws.deserializeAttachment() as WebSocketSessionAttachment | null;
+      if (attachment?.authenticated && revokedIds.has(attachment.sessionId)) {
+        this.sendWs(ws, { protocolVersion: WS_PROTOCOL_VERSION, messageId: generateSafeId('msg', 6),
+          matchId: state.match_id, type: 'error', code: 'SESSION_REVOKED',
+          message: 'You were removed from this waiting room by the administrator.', retryable: false });
+        try { ws.close(4003, 'Removed from waiting room'); } catch { /* already closed */ }
+        closedSockets += 1;
+      }
+    }
+    return { removed: true, closedSockets };
+  }
+
+  public async restoreWaitingRoomParticipant(params: {
+    readonly adminId: string;
+    readonly participantId: string;
+  }): Promise<{ readonly restored: boolean }> {
+    const state = this.getMatchStateOrThrow();
+    if (state.status !== 'LOBBY') {
+      throw new GameRoomError('INVALID_MATCH_STATE', 'Participants can only be restored while the match is in the waiting room.', 409);
+    }
+    const nowMs = Date.now();
+    const exists = this.sql.exec<{ participant_id: string }>(
+      'SELECT participant_id FROM participants WHERE participant_id = ? AND removed_at_ms IS NOT NULL',
+      params.participantId,
+    ).toArray().length > 0;
+    if (!exists) throw new GameRoomError('NOT_FOUND', 'Removed participant not found.', 404);
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('UPDATE participants SET removed_at_ms = NULL, removed_by_admin_id = NULL WHERE participant_id = ?',
+        params.participantId);
+      // Restore is an explicit administrator action; previously issued credentials become valid again.
+      this.sql.exec("UPDATE sessions SET revoked_at_ms = NULL, connected = 0 WHERE role = 'PLAYER' AND principal_id = ?",
+        params.participantId);
+      const seq = this.appendEventInTx('player.restored', { adminId: params.adminId, participantId: params.participantId }, nowMs);
+      this.broadcastLobbySnapshots(state, seq, true);
+    });
+    return { restored: true };
+  }
+
   /**
    * Validates a reconnect token and restores full match + participant snapshot.
    * Safe against duplicate concurrent/retried reconnect calls.
@@ -2199,7 +2269,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           if (state.game_type === 'TUG_OF_WAR') {
             const teamCounts = this.sql
               .exec<{ team_id: string | null; cnt: number }>(
-                'SELECT team_id, COUNT(*) AS cnt FROM participants GROUP BY team_id',
+                'SELECT team_id, COUNT(*) AS cnt FROM participants WHERE removed_at_ms IS NULL GROUP BY team_id',
               )
               .toArray();
             const teamACount = teamCounts.find((r) => r.team_id === 'A')?.cnt ?? 0;
@@ -2216,7 +2286,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               .exec<QuestionRow>('SELECT * FROM match_questions ORDER BY question_index ASC')
               .toArray();
             const participantsForStart = this.sql
-              .exec<ParticipantRow>('SELECT * FROM participants ORDER BY joined_at_ms ASC')
+              .exec<ParticipantRow>('SELECT * FROM participants WHERE removed_at_ms IS NULL ORDER BY joined_at_ms ASC')
               .toArray();
             if (config.questionDistributionMode === 'UNIQUE_PER_PLAYER') {
               let allocationResult: ReturnType<typeof generateMirroredUniqueTugQuestionAllocations>;
@@ -3539,7 +3609,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         visibilityChangeCount: p.visibility_change_count,
         joinedAtMs: p.joined_at_ms,
         disconnectedAtMs: p.disconnected_at_ms ?? null,
-        revoked: revokedSet.has(p.participant_id),
+        revoked: Boolean(p.removed_at_ms) || revokedSet.has(p.participant_id),
       };
     });
 
