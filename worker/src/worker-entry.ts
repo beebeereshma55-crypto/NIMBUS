@@ -13,6 +13,7 @@ import { CoordinatorError, GameCoordinator } from './durable-objects/game-coordi
 import { GameRoom, GameRoomError } from './durable-objects/game-room';
 import { QuestionBank, QuestionBankError } from './durable-objects/question-bank';
 import type { WorkerEnv } from './env';
+import { importStudents, searchStudents, type StudentRegistryEntry } from './student-registry';
 import {
   AdminChangePasswordRequestSchema,
   AdminLoginRequestSchema,
@@ -502,6 +503,40 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
         await requireAdmin(request, env);
         const matches = await coordinator.listMatches(25);
         return jsonResponse({ matches });
+      }
+
+      // Permanent campus student registry (D1; never stored in realtime Durable Objects).
+      if (path === '/api/admin/students') {
+        const adminId = await requireAdmin(request, env);
+        if (!env.STUDENT_REGISTRY) {
+          return errorResponse(
+            'STUDENT_REGISTRY_NOT_CONFIGURED',
+            'The permanent student registry is not provisioned in this environment yet.',
+            503,
+          );
+        }
+        if (request.method === 'GET') {
+          const query = url.searchParams.get('q') ?? '';
+          const students = await searchStudents(env, query, 100);
+          return jsonResponse({ students });
+        }
+        if (request.method === 'POST') {
+          const body = await parseBoundedJsonBody(request, MAX_ADMIN_HTTP_BODY_BYTES);
+          if (!body || typeof body !== 'object' || !Array.isArray((body as { entries?: unknown }).entries)) {
+            return errorResponse('INVALID_STUDENT_IMPORT', 'Expected an entries array.', 400);
+          }
+          const entries = (body as { entries: StudentRegistryEntry[] }).entries;
+          try {
+            const result = await importStudents(env, adminId, entries);
+            return jsonResponse({ result }, 201);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : '';
+            if (message.startsWith('INVALID_STUDENT_') || message.startsWith('DUPLICATE_STUDENT_ID:') || message === 'STUDENT_IMPORT_SIZE_INVALID') {
+              return errorResponse('INVALID_STUDENT_IMPORT', message, 400);
+            }
+            throw err;
+          }
+        }
       }
 
       // Question Bank routes (Admin only): /api/question-packs and /api/question-packs/:packId
