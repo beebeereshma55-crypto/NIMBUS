@@ -262,6 +262,28 @@ export class NimbusApiClient {
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/roster-status`, {}, true);
   }
 
+
+  listStudents(query = ''): Promise<{ readonly students: readonly {
+    readonly studentId: string; readonly fullName: string; readonly rollNumber?: string;
+    readonly branch?: string; readonly section?: string; readonly isActive: boolean;
+    readonly createdAtMs: number; readonly updatedAtMs: number;
+  }[] }> {
+    return this.request(`/api/admin/students?q=${encodeURIComponent(query)}`, {}, true);
+  }
+
+  importStudents(entries: readonly {
+    readonly studentId: string; readonly fullName: string; readonly rollNumber?: string;
+    readonly branch?: string; readonly section?: string;
+  }[]): Promise<{ readonly result: {
+    readonly totalRows: number; readonly insertedRows: number;
+    readonly updatedRows: number; readonly skippedRows: number;
+  } }> {
+    return this.request('/api/admin/students', {
+      method: 'POST',
+      body: JSON.stringify({ entries }),
+    }, true);
+  }
+
   listQuestionPacks(): Promise<{ readonly packs: LocalQuestionPack[] }> {
     return this.request('/api/question-packs', {}, true);
   }
