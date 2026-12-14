@@ -90,9 +90,9 @@ export async function searchStudents(
   const q = query.trim().slice(0, 120);
   const rows = q
     ? await db.prepare(`SELECT * FROM students
-        WHERE student_id = ?1 OR full_name LIKE ?2 ESCAPE '\\\\' OR roll_number LIKE ?2 ESCAPE '\\\\'
+        WHERE student_id = ?1 OR full_name LIKE ?2 OR roll_number LIKE ?2
         ORDER BY full_name COLLATE NOCASE LIMIT ?3`)
-        .bind(q.toUpperCase(), `%${q.replace(/[\\%_]/g, '\\\\.bind(q.toUpperCase(), `%${q.replace(/[\\%_]/g, '')}%`, Math.min(Math.max(limit, 1), 200))')}%`, Math.min(Math.max(limit, 1), 200))
+        .bind(q.toUpperCase(), `%${q.replace(/[\\\\%_]/g, '')}%`, Math.min(Math.max(limit, 1), 200))
         .all<StudentDbRow>()
     : await db.prepare('SELECT * FROM students ORDER BY full_name COLLATE NOCASE LIMIT ?1')
         .bind(Math.min(Math.max(limit, 1), 200))
