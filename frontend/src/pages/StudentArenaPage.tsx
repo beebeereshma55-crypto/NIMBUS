@@ -630,7 +630,7 @@ export function StudentArenaPage() {
     }
     const expectsRosterFormat = previewMatch?.rosterVerificationRequired
       ? /^(?:\d{7}|[ONSR]\d{6})$/
-      : /^\d{7}$/;
+      : /^(?:\d{7}|[ONSR]\d{6})$/;
     if (!expectsRosterFormat.test(studentId.trim())) {
       setError(
         previewMatch?.rosterVerificationRequired
@@ -644,10 +644,10 @@ export function StudentArenaPage() {
     try {
       const status = await api.publicMatchStatus(cleanMatchId);
       setPreviewMatch(status);
-      if (!status.rosterVerificationRequired && !/^\d{7}$/.test(studentId.trim())) {
+      if (!status.rosterVerificationRequired && !/^(?:\d{7}|[ONSR]\d{6})$/.test(studentId.trim())) {
         throw new Error('Enter a valid 7-digit numeric or O/N/S/R-prefixed Student ID for this match.');
       }
-      if (status.rosterVerificationRequired && !/^(\d{7}|[A-Za-z]\d{6})$/.test(studentId.trim())) {
+      if (status.rosterVerificationRequired && !/^(?:\d{7}|[ONSR]\d{6})$/.test(studentId.trim())) {
         throw new Error(
           'Authorized roster requires a 7-digit numeric or O/N/S/R-prefixed Student ID, not a Roll Number.',
         );
