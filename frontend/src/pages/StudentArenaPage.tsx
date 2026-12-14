@@ -629,13 +629,13 @@ export function StudentArenaPage() {
       return;
     }
     const expectsRosterFormat = previewMatch?.rosterVerificationRequired
-      ? /^(\d{7}|[A-Za-z]\d{6})$/
+      ? /^(?:\d{7}|[ONSR]\d{6})$/
       : /^\d{7}$/;
     if (!expectsRosterFormat.test(studentId.trim())) {
       setError(
         previewMatch?.rosterVerificationRequired
-          ? 'Enter your 7-character Student ID (e.g., O220321 or 2100001), not your class Roll Number.'
-          : 'Student ID must be exactly 7 numeric digits.',
+          ? 'Enter a 7-character Student ID (O/N/S/R + 6 digits) or a 7-digit numeric Student ID, not your class Roll Number.'
+          : 'Enter a valid 7-digit numeric or O/N/S/R-prefixed Student ID.',
       );
       return;
     }
@@ -645,11 +645,11 @@ export function StudentArenaPage() {
       const status = await api.publicMatchStatus(cleanMatchId);
       setPreviewMatch(status);
       if (!status.rosterVerificationRequired && !/^\d{7}$/.test(studentId.trim())) {
-        throw new Error('Student ID must be exactly 7 numeric digits for this match.');
+        throw new Error('Enter a valid 7-digit numeric or O/N/S/R-prefixed Student ID for this match.');
       }
       if (status.rosterVerificationRequired && !/^(\d{7}|[A-Za-z]\d{6})$/.test(studentId.trim())) {
         throw new Error(
-          'Authorized roster requires a 7-character Student ID (e.g., O220321 or 2100001), not a Roll Number.',
+          'Authorized roster requires a 7-digit numeric or O/N/S/R-prefixed Student ID, not a Roll Number.',
         );
       }
       setMatchTitle(status.title);
