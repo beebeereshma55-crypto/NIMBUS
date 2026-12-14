@@ -337,10 +337,12 @@ export function ParticipantManagementPanel({
                   )}
                 </td>
                 <td className="px-3.5 py-2.5 text-right">
-                  {p.connectionStatus === 'REVOKED' ? (
+                  {p.removed ? (
                     <Button type="button" size="sm" variant="secondary" loading={removingId === p.participantId}
                       disabled={data?.status !== 'LOBBY' || removingId !== null}
                       onClick={() => void changeRemoval(p, true)}>Restore</Button>
+                  ) : p.connectionStatus === 'REVOKED' ? (
+                    <span className="text-[11px] text-slate-500">Session revoked</span>
                   ) : data?.status === 'LOBBY' ? (
                     <Button type="button" size="sm" variant="danger" loading={removingId === p.participantId}
                       disabled={removingId !== null}
