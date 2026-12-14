@@ -15,7 +15,7 @@ export const RosterStudentIdSchema = z
   .trim()
   .regex(
     /^(\d{7}|[A-Za-z]\d{6})$/,
-    'Student ID must be 7 numeric digits or an authorized 7-character campus ID (e.g., O220321)',
+    'Student ID must be 7 digits or O/N/S/R followed by 6 digits',
   );
 
 export const AuthorizedRosterEntrySchema = z.object({
