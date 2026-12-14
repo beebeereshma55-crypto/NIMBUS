@@ -455,7 +455,19 @@ export function QuestionBankWorkspace({
     setNotice(`Duplicated "${pack.title}" into a new saved pack.`);
   }
 
-  function deletePack(packId: string): void {
+  async function deletePack(packId: string): Promise<void> {
+    // Persist the deletion remotely before changing local state. A failed request must
+    // not leave the UI claiming that a server-backed pack was deleted.
+    if (apiClient) {
+      try {
+        await apiClient.deleteQuestionPack(packId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unknown server error';
+        setNotice(`Could not delete question pack: ${message}`);
+        return;
+      }
+    }
+
     const next = packs.filter((p) => p.packId !== packId);
     persistPacks(next);
     if (activePackId === packId) {
@@ -464,9 +476,6 @@ export function QuestionBankWorkspace({
       } else {
         createNewPack();
       }
-    }
-    if (apiClient) {
-      void apiClient.deleteQuestionPack(packId).catch(() => undefined);
     }
     setNotice('Deleted question pack from Question Bank.');
   }
