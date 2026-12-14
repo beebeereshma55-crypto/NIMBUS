@@ -847,7 +847,7 @@ export function StudentArenaPage() {
             displayName={displayName}
             onDisplayNameChange={setDisplayName}
             studentId={studentId}
-            onStudentIdChange={setStudentId}
+            onStudentIdChange={(value) => setStudentId(value.toUpperCase())}
             teamId={teamId}
             onTeamIdChange={(nextTeam) => {
               setTeamId(nextTeam);
