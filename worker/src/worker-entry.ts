@@ -806,6 +806,7 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
               unansweredCount: participant.unansweredCount ?? 0,
               tabSwitchCount: participant.visibilityChangeCount,
               connectionStatus: participant.revoked ? 'REVOKED' : participant.connected ? 'CONNECTED' : 'DISCONNECTED',
+              removed: participant.removed,
               lastSeenAtMs: participant.disconnectedAtMs,
             })),
             rejectedJoinAttempts: data.rejectedAttempts,
