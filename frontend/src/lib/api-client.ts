@@ -300,6 +300,15 @@ export class NimbusApiClient {
     return this.request(`/api/admin/students?${search.toString()}`, {}, true);
   }
 
+  updateStudentDetails(
+    studentId: string,
+    input: { readonly fullName: string; readonly rollNumber?: string; readonly branch?: string; readonly section?: string },
+  ): Promise<{ readonly student: StudentRegistryRecord }> {
+    return this.request(`/api/admin/students/${encodeURIComponent(studentId)}`, {
+      method: 'PUT', body: JSON.stringify(input),
+    }, true);
+  }
+
   setStudentStatus(
     studentId: string,
     isActive: boolean,
