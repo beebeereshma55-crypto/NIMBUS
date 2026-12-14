@@ -206,44 +206,40 @@ export function ParticipantEntryView({
 
               <div className="grid gap-5 sm:grid-cols-2">
                 <Input
-                  label="Display name"
-                  placeholder="Name on leaderboard"
+                  label={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Display name (optional)'
+                      : 'Display name'
+                  }
+                  placeholder={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Auto-filled from verified registry'
+                      : 'Name on leaderboard'
+                  }
                   value={displayName}
                   onChange={(e) => onDisplayNameChange(e.target.value)}
-                  required
+                  required={!previewMatch?.rosterVerificationRequired}
                   maxLength={48}
                 />
 
                 <Input
                   label={
                     previewMatch?.rosterVerificationRequired
-                      ? 'Authorized Student ID'
-                      : '7-digit Student ID'
+                      ? 'Verified Student ID'
+                      : '7-character Student ID'
                   }
-                  placeholder={
-                    previewMatch?.rosterVerificationRequired ? 'O220321 or 2100001' : '2100001'
-                  }
+                  placeholder="O220321 or 2100001"
                   value={studentId}
                   onChange={(e) =>
                     onStudentIdChange(
-                      previewMatch?.rosterVerificationRequired
-                        ? e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 7)
-                        : e.target.value.replace(/\D/g, '').slice(0, 7),
+                      e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 7),
                     )
                   }
                   required
-                  inputMode={previewMatch?.rosterVerificationRequired ? 'text' : 'numeric'}
-                  pattern={
-                    previewMatch?.rosterVerificationRequired
-                      ? '(\\d{7}|[A-Za-z]\\d{6})'
-                      : '\\d{7}'
-                  }
+                  inputMode="text"
+                  pattern="(\d{7}|[ONSRonsr]\d{6})"
                   maxLength={7}
-                  hint={
-                    previewMatch?.rosterVerificationRequired
-                      ? 'Authorized IDNO / Student ID (not Roll Number) · Private to host'
-                      : '7 numeric digits · Private to host'
-                  }
+                  hint="Campus Student ID (not your class Roll Number) · Private to host"
                 />
               </div>
 
@@ -274,16 +270,25 @@ export function ParticipantEntryView({
             <div>
               <p className="text-xs font-semibold text-cyan-300">Individual Scoring Telemetry</p>
 
-              {/* Precision Speed-Bonus Visual Meter */}
+              {/* Server-Authoritative Live Quiz Rules Summary */}
               <div className="mt-6 rounded-2xl border border-cyan-400/20 bg-[#050a17]/85 p-5">
                 <div className="flex items-center justify-between text-xs text-slate-400">
-                  <span>Official Live Quiz Formula</span>
-                  <span className="font-mono font-semibold text-cyan-300">60s / 120s</span>
+                  <span>Server-Authoritative Engine</span>
+                  <span className="font-mono font-semibold text-cyan-300">
+                    {previewMatch?.timerMode === 'WHOLE_QUIZ'
+                      ? 'Whole-Quiz Timer'
+                      : 'Per-Question Timer'}
+                  </span>
                 </div>
 
-                <div className="mt-4 flex items-baseline gap-2 font-mono tabular-nums">
-                  <span className="font-display text-4xl font-black text-white">500</span>
-                  <span className="text-sm font-semibold text-cyan-300">+ remaining sec</span>
+                <div className="mt-4">
+                  <p className="font-display text-xl font-black text-white">
+                    Synchronized Live Scoring
+                  </p>
+                  <p className="mt-1.5 text-xs leading-relaxed text-slate-400">
+                    Scores, deadlines, and rankings are calculated exclusively on the competition
+                    server using the host&apos;s configured scoring profile.
+                  </p>
                 </div>
 
                 <div className="mt-4 space-y-2" aria-hidden="true">
@@ -291,23 +296,23 @@ export function ParticipantEntryView({
                     <div className="h-full w-4/5 rounded-full bg-gradient-to-r from-cyan-400 via-sky-400 to-indigo-400" />
                   </div>
                   <div className="flex justify-between font-mono text-[11px] text-slate-400 tabular-nums">
-                    <span>Faster answer</span>
-                    <span>Higher speed bonus</span>
+                    <span>Accuracy &amp; Speed</span>
+                    <span>Verified on Server</span>
                   </div>
                 </div>
               </div>
 
               <dl className="mt-6 grid grid-cols-2 gap-4 border-t border-slate-800/80 pt-5 text-xs">
                 <div>
-                  <dt className="text-slate-400">Arena capacity</dt>
-                  <dd className="mt-1 font-display text-lg font-bold text-white tabular-nums">
-                    500 Solo
+                  <dt className="text-slate-400">Result Privacy</dt>
+                  <dd className="mt-1 font-display text-base font-bold text-white">
+                    Private Until Publish
                   </dd>
                 </div>
                 <div>
                   <dt className="text-slate-400">Tie-breaker</dt>
-                  <dd className="mt-1 font-display text-lg font-bold text-white">
-                    Lowest time
+                  <dd className="mt-1 font-display text-base font-bold text-white">
+                    Lowest Answer Time
                   </dd>
                 </div>
               </dl>
@@ -538,44 +543,40 @@ export function ParticipantEntryView({
                 ) : null}
 
                 <Input
-                  label="Display name"
-                  placeholder="Teammate name shown in squad roster"
+                  label={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Display name (optional)'
+                      : 'Display name'
+                  }
+                  placeholder={
+                    previewMatch?.rosterVerificationRequired
+                      ? 'Auto-filled from verified registry'
+                      : 'Teammate name shown in squad roster'
+                  }
                   value={displayName}
                   onChange={(e) => onDisplayNameChange(e.target.value)}
-                  required
+                  required={!previewMatch?.rosterVerificationRequired}
                   maxLength={48}
                 />
 
                 <Input
                   label={
                     previewMatch?.rosterVerificationRequired
-                      ? 'Authorized Student ID'
-                      : '7-digit Student ID'
+                      ? 'Verified Student ID'
+                      : '7-character Student ID'
                   }
-                  placeholder={
-                    previewMatch?.rosterVerificationRequired ? 'O220321 or 2100001' : '2100001'
-                  }
+                  placeholder="O220321 or 2100001"
                   value={studentId}
                   onChange={(e) =>
                     onStudentIdChange(
-                      previewMatch?.rosterVerificationRequired
-                        ? e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 7)
-                        : e.target.value.replace(/\D/g, '').slice(0, 7),
+                      e.target.value.replace(/[^a-zA-Z0-9]/g, '').toUpperCase().slice(0, 7),
                     )
                   }
                   required
-                  inputMode={previewMatch?.rosterVerificationRequired ? 'text' : 'numeric'}
-                  pattern={
-                    previewMatch?.rosterVerificationRequired
-                      ? '(\\d{7}|[A-Za-z]\\d{6})'
-                      : '\\d{7}'
-                  }
+                  inputMode="text"
+                  pattern="(\d{7}|[ONSRonsr]\d{6})"
                   maxLength={7}
-                  hint={
-                    previewMatch?.rosterVerificationRequired
-                      ? 'Authorized IDNO / Student ID (not Roll Number). Never shown publicly.'
-                      : 'Exactly 7 numeric digits. Never shown to other students.'
-                  }
+                  hint="Campus Student ID (not your class Roll Number). Never shown to other students."
                 />
 
                 {error ? (

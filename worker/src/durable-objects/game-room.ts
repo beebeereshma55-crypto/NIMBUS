@@ -11,6 +11,7 @@ import {
   evaluateExactMatchAnswer,
   isAnswerRevealVisibleForPolicy,
   isScoreVisibleForPolicy,
+  OFFICIAL_LIVE_QUIZ_BASE_POINTS,
   OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
   resolveLiveQuizMatchRules,
   RuleValidationError,
@@ -29,6 +30,7 @@ import {
   generateTugParticipantQuestionOrder,
   resolveTugOfWarMatchRules,
   scoreTugOfWarAnswer,
+  shuffleQuestionOrderCrypto,
   TUG_ROPE_CENTER,
   validateTugTeamJoin,
   validateTugTeamStartReadiness,
@@ -50,11 +52,13 @@ import {
   WindowRateLimiter,
 } from '../engine/timing';
 import type {
+  AdminParticipantView,
   CreateMatchPayload,
   EngineSnapshotView,
   MatchStatus,
   PublicParticipantView,
   PublicQuestionView,
+  RejectedJoinAttemptView,
   RoundStatus,
   SessionRole,
   TugLiveStateView,
@@ -76,6 +80,7 @@ import {
   type ClientWsMessage,
   type ServerWsMessage,
 } from '../protocol/ws-protocol';
+import { getStudentById } from '../student-registry';
 import type { GameCoordinator } from './game-coordinator';
 
 export type HostLifecycleCommandInput = z.infer<typeof HostLifecycleCommandSchema>;
@@ -158,6 +163,19 @@ interface ParticipantRow extends Record<string, unknown> {
   current_step_index: number;
   current_question_started_at_ms: number | null;
   disconnected_at_ms: number | null;
+  roll_number?: string | null;
+  branch?: string | null;
+  section?: string | null;
+}
+
+interface JoinAttemptRow extends Record<string, unknown> {
+  attempt_id: number;
+  student_id: string;
+  display_name: string;
+  team_id: string | null;
+  reason_code: string;
+  message: string;
+  attempted_at_ms: number;
 }
 
 interface SessionRow extends Record<string, unknown> {
@@ -230,8 +248,10 @@ interface MatchConfigJson {
   readonly officialTimeLimitSec: OfficialLiveQuizTimerSec | null;
   readonly maxParticipants: number;
   readonly questionDistributionMode: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+  readonly jumbleQuestions?: boolean;
   readonly uniqueAllocationSummary?: TugUniqueSlotSummary;
   readonly requireRosterVerification?: boolean;
+  readonly usePermanentStudentRegistry?: boolean;
   readonly customConfig: CustomQuizRulesConfig;
 }
 
@@ -323,10 +343,12 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       officialTimeLimitSec: parsed.officialTimeLimitSec ?? null,
       maxParticipants: parsed.maxParticipants ?? OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
       questionDistributionMode: parsed.questionDistributionMode ?? 'SHARED_SET',
+      jumbleQuestions: parsed.jumbleQuestions ?? false,
       ...(parsed.uniqueAllocationSummary
         ? { uniqueAllocationSummary: parsed.uniqueAllocationSummary }
         : {}),
       requireRosterVerification: parsed.requireRosterVerification ?? false,
+      usePermanentStudentRegistry: parsed.usePermanentStudentRegistry ?? false,
       customConfig: parsed.customConfig
         ? {
             scoringProfile:
@@ -633,13 +655,21 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     if (state.game_type !== 'TUG_OF_WAR') {
       return undefined;
     }
+    const config = this.getMatchConfig(state);
     const questions = this.sql
-      .exec<QuestionRow>('SELECT base_points FROM match_questions')
+      .exec<QuestionRow>('SELECT base_points, time_limit_sec FROM match_questions')
       .toArray();
-    const maxTeamPossibleScoreMilliPerPlayer = questions.reduce(
-      (sum, q) => sum + q.base_points * 1000,
-      0,
-    );
+    const maxTeamPossibleScoreMilliPerPlayer = questions.reduce((sum, q) => {
+      if (state.mode === 'CUSTOM') {
+        if (config.customConfig.scoringProfile === 'OFFICIAL_PDF') {
+          return sum + (OFFICIAL_LIVE_QUIZ_BASE_POINTS + q.time_limit_sec) * 1000;
+        }
+        if (config.customConfig.scoringProfile === 'ACCURACY_PLUS_SPEED') {
+          return sum + (q.base_points + q.time_limit_sec) * 1000;
+        }
+      }
+      return sum + q.base_points * 1000;
+    }, 0);
     const participants = this.sql
       .exec<ParticipantRow>('SELECT * FROM participants ORDER BY participant_id ASC')
       .toArray();
@@ -1136,7 +1166,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               : 0,
           allowAnswerChange: false,
           allowCustomNavigation: false,
-          wholeQuizTimerSec: null,
+          wholeQuizTimerSec:
+            params.payload.mode === 'CUSTOM'
+              ? (params.payload.config?.customConfig?.wholeQuizTimerSec ?? null)
+              : null,
           maxParticipants: tugRules.maxTotalPlayers,
         };
       } else {
@@ -1152,6 +1185,9 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       throw err;
     }
 
+    const usePermanentStudentRegistry = Boolean(
+      params.payload.config?.usePermanentStudentRegistry,
+    );
     const config: MatchConfigJson = {
       defaultRoundGraceMs: params.payload.config?.defaultRoundGraceMs ?? DEFAULT_DEADLINE_GRACE_MS,
       reconnectTokenTtlMs:
@@ -1174,18 +1210,30 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       officialTimeLimitSec: resolvedOfficialTimeLimitSec,
       maxParticipants: resolvedMaxParticipants,
       questionDistributionMode: params.payload.config?.questionDistributionMode ?? 'SHARED_SET',
-      requireRosterVerification: Boolean(params.payload.config?.requireRosterVerification),
+      jumbleQuestions: Boolean(params.payload.config?.jumbleQuestions),
+      requireRosterVerification: Boolean(
+        params.payload.config?.requireRosterVerification || usePermanentStudentRegistry,
+      ),
+      usePermanentStudentRegistry,
       customConfig: resolvedCustomConfig,
     };
 
     const authorizedRoster = params.payload.config?.authorizedRoster ?? [];
-    if (config.requireRosterVerification && authorizedRoster.length === 0) {
+    if (
+      config.requireRosterVerification &&
+      authorizedRoster.length === 0 &&
+      !config.usePermanentStudentRegistry
+    ) {
       throw new GameRoomError(
         'ROSTER_REQUIRED',
         'Authorized student roster entries are required when roster verification is enabled',
         400,
       );
     }
+
+    const persistedQuestions = config.jumbleQuestions
+      ? shuffleQuestionOrderCrypto(orderedQuestions)
+      : orderedQuestions;
 
     this.ctx.storage.transactionSync(() => {
       const existing = this.sql
@@ -1214,8 +1262,8 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         JSON.stringify(config),
       );
 
-      for (let i = 0; i < orderedQuestions.length; i++) {
-        const q = orderedQuestions[i];
+      for (let i = 0; i < persistedQuestions.length; i++) {
+        const q = persistedQuestions[i];
         const qType = q.questionType ?? 'MULTIPLE_CHOICE';
         const acceptedAnswers =
           qType === 'EXACT_MATCH'
@@ -1301,9 +1349,37 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     }
   }
 
+  private recordRejectedJoinAttempt(params: {
+    readonly studentId: string;
+    readonly displayName: string;
+    readonly teamId?: string | null;
+    readonly reasonCode: string;
+    readonly message: string;
+  }): void {
+    try {
+      this.sql.exec(
+        `INSERT INTO join_attempts (student_id, display_name, team_id, reason_code, message, attempted_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?)`,
+        params.studentId.slice(0, 32),
+        params.displayName.slice(0, 80),
+        params.teamId ?? null,
+        params.reasonCode,
+        params.message.slice(0, 240),
+        Date.now(),
+      );
+      this.sql.exec(
+        `DELETE FROM join_attempts WHERE attempt_id NOT IN (
+           SELECT attempt_id FROM join_attempts ORDER BY attempt_id DESC LIMIT 200
+         )`,
+      );
+    } catch {
+      // Never block error reporting if audit table insert fails.
+    }
+  }
+
   /**
-   * Registers a student in the waiting room (`LOBBY`) with unique 7-digit studentId enforcement
-   * and returns opaque CSPRNG session + reconnect tokens.
+   * Registers a student in the waiting room (`LOBBY`) with unique 7-character Student ID enforcement,
+   * optional D1 permanent Student Registry or match-scoped roster verification, and opaque CSPRNG tokens.
    */
   public async joinParticipant(
     rawBody: unknown,
@@ -1311,6 +1387,8 @@ export class GameRoom extends DurableObject<WorkerEnv> {
   ): Promise<{
     readonly matchId: string;
     readonly participantId: string;
+    readonly displayName: string;
+    readonly teamId?: 'A' | 'B';
     readonly sessionId: string;
     readonly sessionToken: string;
     readonly reconnectToken: string;
@@ -1321,26 +1399,41 @@ export class GameRoom extends DurableObject<WorkerEnv> {
 
     const preState = this.getMatchStateOrThrow();
     const preConfig = this.getMatchConfig(preState);
-    const joinSchema = preConfig.requireRosterVerification
-      ? RosterJoinMatchRequestSchema
-      : JoinMatchRequestSchema;
+    const joinSchema =
+      preConfig.requireRosterVerification || preConfig.usePermanentStudentRegistry
+        ? RosterJoinMatchRequestSchema
+        : JoinMatchRequestSchema;
+
+    const rawIdForLog =
+      rawBody && typeof rawBody === 'object' && 'studentId' in rawBody
+        ? String((rawBody as { studentId?: unknown }).studentId ?? '').trim()
+        : '';
+    const rawNameForLog =
+      rawBody && typeof rawBody === 'object' && 'displayName' in rawBody
+        ? String((rawBody as { displayName?: unknown }).displayName ?? '').trim()
+        : '';
+    const rawTeamForLog =
+      rawBody && typeof rawBody === 'object' && 'teamId' in rawBody
+        ? String((rawBody as { teamId?: unknown }).teamId ?? '').trim() || null
+        : null;
 
     const parsed = joinSchema.safeParse(rawBody);
     if (!parsed.success) {
       const hasStudentErr = parsed.error.issues.some((i) => i.path.includes('studentId'));
-      const rawId =
-        rawBody && typeof rawBody === 'object' && 'studentId' in rawBody
-          ? String((rawBody as { studentId?: unknown }).studentId ?? '').trim()
-          : '';
       const rollHint =
-        hasStudentErr && /^\d{1,3}$/.test(rawId)
+        hasStudentErr && /^\d{1,3}$/.test(rawIdForLog)
           ? ' Use your 7-character Student ID, not your class Roll Number.'
           : '';
-      throw new GameRoomError(
-        hasStudentErr ? 'INVALID_STUDENT_ID_FORMAT' : 'VALIDATION_ERROR',
-        `${parsed.error.issues.map((i) => i.message).join('; ')}${rollHint}`,
-        400,
-      );
+      const code = hasStudentErr ? 'INVALID_STUDENT_ID_FORMAT' : 'VALIDATION_ERROR';
+      const message = `${parsed.error.issues.map((i) => i.message).join('; ')}${rollHint}`;
+      this.recordRejectedJoinAttempt({
+        studentId: rawIdForLog || '(empty)',
+        displayName: rawNameForLog || '(unnamed)',
+        teamId: rawTeamForLog,
+        reasonCode: code,
+        message,
+      });
+      throw new GameRoomError(code, message, 400);
     }
 
     const normalizedStudentId = parsed.data.studentId.trim().toUpperCase();
@@ -1363,6 +1456,20 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     }
 
     const config = this.getMatchConfig(state);
+    // Optional async lookup against permanent Cloudflare D1 Student Registry before entering SQLite transaction
+    let d1StudentRecord: Awaited<ReturnType<typeof getStudentById>> = null;
+    if (config.requireRosterVerification || this.env.STUDENT_REGISTRY) {
+      const hasLocalRoster =
+        this.sql.exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM match_roster').one().cnt > 0;
+      if (config.usePermanentStudentRegistry || (!hasLocalRoster && this.env.STUDENT_REGISTRY)) {
+        try {
+          d1StudentRecord = await getStudentById(this.env, normalizedStudentId);
+        } catch {
+          d1StudentRecord = null;
+        }
+      }
+    }
+
     const nowMs = Date.now();
     const participantId = generateSafeId('p', 8);
     const sessionId = generateSafeId('s', 8);
@@ -1376,197 +1483,280 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     const reconnectTokenExpiresAtMs = nowMs + config.reconnectTokenTtlMs;
 
     let eventSeq = 0;
+    let resolvedDisplayName = parsed.data.displayName.trim();
+    let resolvedRollNumber: string | null = null;
+    let resolvedBranch: string | null = null;
+    let resolvedSection: string | null = null;
+    let assignedTeamOut: 'A' | 'B' | null = null;
     let joinedParticipantHost: PublicParticipantView | null = null;
     let joinedParticipantPlayer: PublicParticipantView | null = null;
 
-    this.ctx.storage.transactionSync(() => {
-      const freshState = this.getMatchStateOrThrow();
-      if (freshState.status !== 'LOBBY') {
-        throw new GameRoomError(
-          freshState.status === 'CREATED' ? 'REGISTRATION_LOCKED' : 'MATCH_CLOSED',
-          `Cannot join match in status "${freshState.status}"`,
-          409,
-        );
-      }
+    const failJoin = (code: string, message: string, status: number): never => {
+      this.recordRejectedJoinAttempt({
+        studentId: normalizedStudentId,
+        displayName: parsed.data.displayName || '(auto)',
+        teamId: parsed.data.teamId ?? null,
+        reasonCode: code,
+        message,
+      });
+      throw new GameRoomError(code, message, status);
+    };
 
-      const currentCount = this.sql
-        .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM participants')
-        .one().cnt;
-      if (currentCount >= config.maxParticipants) {
-        throw new GameRoomError(
-          'MATCH_FULL',
-          `Match has reached maximum participant limit (${config.maxParticipants})`,
-          409,
-        );
-      }
+    const matchesAuthorizedName = (inputName: string, officialName: string): boolean => {
+      const normInputName = inputName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      if (!normInputName) return true;
+      const normRosterName = officialName
+        .trim()
+        .toLowerCase()
+        .replace(/[^a-z0-9\s]/g, ' ')
+        .replace(/\s+/g, ' ')
+        .trim();
+      const rosterTokens = new Set(normRosterName.split(' ').filter((t) => t.length >= 2));
+      const inputTokens = normInputName.split(' ').filter((t) => t.length >= 2);
+      return (
+        normInputName === normRosterName ||
+        (inputTokens.length > 0 && inputTokens.every((t) => rosterTokens.has(t)))
+      );
+    };
 
-      const dupStudent = this.sql
-        .exec<{ participant_id: string }>(
-          'SELECT participant_id FROM participants WHERE student_id = ?',
-          normalizedStudentId,
-        )
-        .toArray();
-      if (dupStudent.length > 0) {
-        throw new GameRoomError(
-          'DUPLICATE_STUDENT_ID',
-          'A participant with this Student ID is already registered in this match',
-          409,
-        );
-      }
-
-      if (config.requireRosterVerification) {
-        const rosterRows = this.sql
-          .exec<{
-            student_id: string;
-            full_name: string;
-            roll_number: string | null;
-            verified_participant_id: string | null;
-          }>(
-            'SELECT student_id, full_name, roll_number, verified_participant_id FROM match_roster WHERE student_id = ?',
-            normalizedStudentId,
-          )
-          .toArray();
-        if (rosterRows.length === 0) {
+    try {
+      this.ctx.storage.transactionSync(() => {
+        const freshState = this.getMatchStateOrThrow();
+        if (freshState.status !== 'LOBBY') {
           throw new GameRoomError(
-            'ROSTER_NOT_AUTHORIZED',
-            'Student ID was not found on the authorized roster for this competition',
-            403,
-          );
-        }
-        const rosterEntry = rosterRows[0];
-        if (rosterEntry.verified_participant_id) {
-          throw new GameRoomError(
-            'DUPLICATE_STUDENT_ID',
-            'This authorized Student ID has already checked in',
+            freshState.status === 'CREATED' ? 'REGISTRATION_LOCKED' : 'MATCH_CLOSED',
+            `Cannot join match in status "${freshState.status}"`,
             409,
           );
         }
-        const normInputName = parsed.data.displayName
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9\s]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        const normRosterName = rosterEntry.full_name
-          .trim()
-          .toLowerCase()
-          .replace(/[^a-z0-9\s]/g, ' ')
-          .replace(/\s+/g, ' ')
-          .trim();
-        const rosterTokens = new Set(normRosterName.split(' ').filter((t) => t.length >= 2));
-        const inputTokens = normInputName.split(' ').filter((t) => t.length >= 2);
-        const nameMatches =
-          normInputName === normRosterName ||
-          (inputTokens.length > 0 && inputTokens.every((t) => rosterTokens.has(t)));
-        if (!nameMatches) {
+
+        const currentCount = this.sql
+          .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM participants')
+          .one().cnt;
+        if (currentCount >= config.maxParticipants) {
           throw new GameRoomError(
-            'ROSTER_NAME_MISMATCH',
-            'Display name does not match the authorized student roster record for that Student ID',
-            403,
+            'MATCH_FULL',
+            `Match has reached maximum participant limit (${config.maxParticipants})`,
+            409,
           );
         }
-        this.sql.exec(
-          'UPDATE match_roster SET verified_participant_id = ? WHERE student_id = ?',
-          participantId,
-          normalizedStudentId,
-        );
-      }
 
-      let assignedTeamId: 'A' | 'B' | null = parsed.data.teamId ?? null;
-      let questionOrderJson: string | null = null;
-      if (freshState.game_type === 'TUG_OF_WAR') {
-        const teamCountRow = this.sql
-          .exec<{ cnt: number }>(
-            'SELECT COUNT(*) AS cnt FROM participants WHERE team_id = ?',
-            parsed.data.teamId ?? '',
+        const dupStudent = this.sql
+          .exec<{ participant_id: string }>(
+            'SELECT participant_id FROM participants WHERE student_id = ?',
+            normalizedStudentId,
           )
-          .one();
-        try {
-          assignedTeamId = validateTugTeamJoin({
-            teamId: parsed.data.teamId,
-            currentTeamCount: teamCountRow.cnt,
-          });
-        } catch (err) {
-          if (err instanceof RuleValidationError) {
-            throw new GameRoomError(err.code, err.message, err.status);
+          .toArray();
+        if (dupStudent.length > 0) {
+          throw new GameRoomError(
+            'DUPLICATE_STUDENT_ID',
+            'A participant with this Student ID is already registered in this match',
+            409,
+          );
+        }
+
+        if (config.requireRosterVerification) {
+          const localRosterCount = this.sql
+            .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM match_roster')
+            .one().cnt;
+
+          if (localRosterCount > 0) {
+            const rosterRows = this.sql
+              .exec<{
+                student_id: string;
+                full_name: string;
+                roll_number: string | null;
+                branch: string | null;
+                section: string | null;
+                verified_participant_id: string | null;
+              }>(
+                'SELECT student_id, full_name, roll_number, branch, section, verified_participant_id FROM match_roster WHERE student_id = ?',
+                normalizedStudentId,
+              )
+              .toArray();
+            if (rosterRows.length === 0) {
+              throw new GameRoomError(
+                'ROSTER_NOT_AUTHORIZED',
+                'Student ID was not found on the authorized roster for this competition',
+                403,
+              );
+            }
+            const rosterEntry = rosterRows[0];
+            if (rosterEntry.verified_participant_id) {
+              throw new GameRoomError(
+                'DUPLICATE_STUDENT_ID',
+                'This authorized Student ID has already checked in',
+                409,
+              );
+            }
+            if (!matchesAuthorizedName(parsed.data.displayName, rosterEntry.full_name)) {
+              throw new GameRoomError(
+                'ROSTER_NAME_MISMATCH',
+                'Display name does not match the authorized student roster record for that Student ID',
+                403,
+              );
+            }
+            resolvedDisplayName = rosterEntry.full_name.slice(0, 48);
+            resolvedRollNumber = rosterEntry.roll_number;
+            resolvedBranch = rosterEntry.branch;
+            resolvedSection = rosterEntry.section;
+            this.sql.exec(
+              'UPDATE match_roster SET verified_participant_id = ? WHERE student_id = ?',
+              participantId,
+              normalizedStudentId,
+            );
+          } else {
+            if (!d1StudentRecord) {
+              throw new GameRoomError(
+                'ROSTER_NOT_AUTHORIZED',
+                'Student ID was not found in the permanent campus Student Registry',
+                403,
+              );
+            }
+            if (!d1StudentRecord.isActive) {
+              throw new GameRoomError(
+                'STUDENT_INACTIVE',
+                'This Student ID is currently marked inactive in the Student Registry',
+                403,
+              );
+            }
+            if (!matchesAuthorizedName(parsed.data.displayName, d1StudentRecord.fullName)) {
+              throw new GameRoomError(
+                'ROSTER_NAME_MISMATCH',
+                'Entered name does not match the registered student record for that Student ID',
+                403,
+              );
+            }
+            resolvedDisplayName = d1StudentRecord.fullName.slice(0, 48);
+            resolvedRollNumber = d1StudentRecord.rollNumber ?? null;
+            resolvedBranch = d1StudentRecord.branch ?? null;
+            resolvedSection = d1StudentRecord.section ?? null;
           }
-          throw err;
+        } else {
+          if (!resolvedDisplayName) {
+            if (d1StudentRecord?.isActive) {
+              resolvedDisplayName = d1StudentRecord.fullName.slice(0, 48);
+            } else {
+              throw new GameRoomError('VALIDATION_ERROR', 'Display name is required', 400);
+            }
+          }
+          if (d1StudentRecord) {
+            resolvedRollNumber = d1StudentRecord.rollNumber ?? null;
+            resolvedBranch = d1StudentRecord.branch ?? null;
+            resolvedSection = d1StudentRecord.section ?? null;
+          }
         }
-        const orderedQuestionIds = this.sql
-          .exec<{ question_id: string }>(
-            'SELECT question_id FROM match_questions ORDER BY question_index ASC',
-          )
-          .toArray()
-          .map((q) => q.question_id);
-        if (config.questionDistributionMode === 'SHARED_SET') {
-          const shuffledOrder = generateTugParticipantQuestionOrder({
-            matchId: freshState.match_id,
-            participantId,
-            orderedQuestionIds,
-          });
-          questionOrderJson = JSON.stringify(shuffledOrder);
+
+        let assignedTeamId: 'A' | 'B' | null = parsed.data.teamId ?? null;
+        let questionOrderJson: string | null = null;
+        if (freshState.game_type === 'TUG_OF_WAR') {
+          const teamCountRow = this.sql
+            .exec<{ cnt: number }>(
+              'SELECT COUNT(*) AS cnt FROM participants WHERE team_id = ?',
+              parsed.data.teamId ?? '',
+            )
+            .one();
+          try {
+            assignedTeamId = validateTugTeamJoin({
+              teamId: parsed.data.teamId,
+              currentTeamCount: teamCountRow.cnt,
+            });
+          } catch (err) {
+            if (err instanceof RuleValidationError) {
+              throw new GameRoomError(err.code, err.message, err.status);
+            }
+            throw err;
+          }
+          const orderedQuestionIds = this.sql
+            .exec<{ question_id: string }>(
+              'SELECT question_id FROM match_questions ORDER BY question_index ASC',
+            )
+            .toArray()
+            .map((q) => q.question_id);
+          if (config.questionDistributionMode === 'SHARED_SET') {
+            const shuffledOrder = generateTugParticipantQuestionOrder({
+              matchId: freshState.match_id,
+              participantId,
+              orderedQuestionIds,
+            });
+            questionOrderJson = JSON.stringify(shuffledOrder);
+          }
         }
+        assignedTeamOut = assignedTeamId;
+
+        this.sql.exec(
+          `INSERT INTO participants (
+            participant_id, display_name, student_id, team_id,
+            score_milli, total_answer_time_ms, correct_count, wrong_count,
+            unanswered_count, visibility_change_count, ready, joined_at_ms,
+            question_order_json, current_step_index, roll_number, branch, section
+          ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?, 0, ?, ?, ?)`,
+          participantId,
+          resolvedDisplayName,
+          normalizedStudentId,
+          assignedTeamId,
+          nowMs,
+          questionOrderJson,
+          resolvedRollNumber,
+          resolvedBranch,
+          resolvedSection,
+        );
+
+        this.sql.exec(
+          `INSERT INTO sessions (
+            session_id, role, principal_id, session_token_hash, session_token_expires_at_ms,
+            reconnect_token_hash, reconnect_token_expires_at_ms, connected, last_seen_at_ms, created_at_ms
+          ) VALUES (?, 'PLAYER', ?, ?, ?, ?, ?, 0, ?, ?)`,
+          sessionId,
+          participantId,
+          sessionTokenHash,
+          sessionTokenExpiresAtMs,
+          reconnectTokenHash,
+          reconnectTokenExpiresAtMs,
+          nowMs,
+          nowMs,
+        );
+
+        eventSeq = this.appendEventInTx(
+          'player.joined',
+          { participantId, displayName: resolvedDisplayName },
+          nowMs,
+        );
+
+        joinedParticipantHost = {
+          participantId,
+          displayName: resolvedDisplayName,
+          teamId: assignedTeamId,
+          scoreMilli: 0,
+          totalAnswerTimeMs: 0,
+          correctCount: 0,
+          wrongCount: 0,
+          unansweredCount: 0,
+          connected: false,
+        };
+        joinedParticipantPlayer = {
+          participantId,
+          displayName: resolvedDisplayName,
+          teamId: assignedTeamId,
+          scoreMilli: this.canRevealScoresToPlayer(freshState) ? 0 : null,
+          totalAnswerTimeMs: this.canRevealScoresToPlayer(freshState) ? 0 : null,
+          correctCount: this.canRevealScoresToPlayer(freshState) ? 0 : null,
+          wrongCount: this.canRevealScoresToPlayer(freshState) ? 0 : null,
+          unansweredCount: this.canRevealScoresToPlayer(freshState) ? 0 : null,
+          connected: false,
+        };
+      });
+    } catch (err) {
+      if (err instanceof GameRoomError) {
+        failJoin(err.code, err.message.replace(/^\[[A-Z0-9_]+:\d{3}\]\s*/, ''), err.statusCode);
       }
-
-      this.sql.exec(
-        `INSERT INTO participants (
-          participant_id, display_name, student_id, team_id,
-          score_milli, total_answer_time_ms, correct_count, wrong_count,
-          unanswered_count, visibility_change_count, ready, joined_at_ms,
-          question_order_json, current_step_index
-        ) VALUES (?, ?, ?, ?, 0, 0, 0, 0, 0, 0, 0, ?, ?, 0)`,
-        participantId,
-        parsed.data.displayName,
-        normalizedStudentId,
-        assignedTeamId,
-        nowMs,
-        questionOrderJson,
-      );
-
-      this.sql.exec(
-        `INSERT INTO sessions (
-          session_id, role, principal_id, session_token_hash, session_token_expires_at_ms,
-          reconnect_token_hash, reconnect_token_expires_at_ms, connected, last_seen_at_ms, created_at_ms
-        ) VALUES (?, 'PLAYER', ?, ?, ?, ?, ?, 0, ?, ?)`,
-        sessionId,
-        participantId,
-        sessionTokenHash,
-        sessionTokenExpiresAtMs,
-        reconnectTokenHash,
-        reconnectTokenExpiresAtMs,
-        nowMs,
-        nowMs,
-      );
-
-      eventSeq = this.appendEventInTx(
-        'player.joined',
-        { participantId, displayName: parsed.data.displayName },
-        nowMs,
-      );
-
-      joinedParticipantHost = {
-        participantId,
-        displayName: parsed.data.displayName,
-        teamId: parsed.data.teamId ?? null,
-        scoreMilli: 0,
-        totalAnswerTimeMs: 0,
-        correctCount: 0,
-        wrongCount: 0,
-        unansweredCount: 0,
-        connected: false,
-      };
-      joinedParticipantPlayer = {
-        participantId,
-        displayName: parsed.data.displayName,
-        teamId: parsed.data.teamId ?? null,
-        scoreMilli: this.canRevealScoresToPlayer(freshState) ? 0 : null,
-        totalAnswerTimeMs: this.canRevealScoresToPlayer(freshState) ? 0 : null,
-        correctCount: this.canRevealScoresToPlayer(freshState) ? 0 : null,
-        wrongCount: this.canRevealScoresToPlayer(freshState) ? 0 : null,
-        unansweredCount: this.canRevealScoresToPlayer(freshState) ? 0 : null,
-        connected: false,
-      };
-    });
+      throw err;
+    }
 
     this.broadcastMessage(
       {
@@ -1596,6 +1786,8 @@ export class GameRoom extends DurableObject<WorkerEnv> {
     return {
       matchId: state.match_id,
       participantId,
+      displayName: resolvedDisplayName,
+      ...(assignedTeamOut ? { teamId: assignedTeamOut } : {}),
       sessionId,
       sessionToken,
       reconnectToken,
@@ -2062,9 +2254,16 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               );
               uniqueAllocationApplied = true;
             }
-            const totalTimeLimitSec = allQuestions.reduce((sum, q) => sum + q.time_limit_sec, 0);
+            const totalTimeLimitSec =
+              state.mode === 'CUSTOM' && config.customConfig.wholeQuizTimerSec
+                ? config.customConfig.wholeQuizTimerSec
+                : allQuestions.reduce((sum, q) => sum + q.time_limit_sec, 0);
             const firstQuestion = allQuestions[0];
             const deadlineAtMs = computeDeadlineMs(nowMs, totalTimeLimitSec);
+            const tugMatchDeadline =
+              state.mode === 'CUSTOM' && config.customConfig.wholeQuizTimerSec
+                ? deadlineAtMs
+                : null;
             const existingRound = this.getActiveRound();
             const nextRoundVersion = (existingRound?.round_version ?? 0) + 1;
 
@@ -2073,9 +2272,10 @@ export class GameRoom extends DurableObject<WorkerEnv> {
                SET status = 'IN_PROGRESS',
                    paused_at_ms = NULL,
                    started_at_ms = COALESCE(started_at_ms, ?),
-                   match_deadline_at_ms = NULL
+                   match_deadline_at_ms = COALESCE(match_deadline_at_ms, ?)
                WHERE id = 1`,
               nowMs,
+              tugMatchDeadline,
             );
             this.sql.exec(
               `INSERT INTO active_round (
@@ -3034,29 +3234,19 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       // 3. Server-authoritative scoring: Competition Mode vs isolated Custom Mode vs Tug of War
       const scored =
         state.game_type === 'TUG_OF_WAR' && tugParticipant
-          ? (() => {
-              const tugBase = scoreTugOfWarAnswer({
-                isCorrect: isCorrectRaw,
-                basePoints: question.base_points,
-                questionStartedAtMs:
-                  tugParticipant.current_question_started_at_ms ?? round.started_at_ms ?? nowMs,
-                acceptedAtMs: nowMs,
-                timeLimitSec: question.time_limit_sec,
-                deadlineAtMs: round.deadline_at_ms,
-              });
-              if (
-                !isCorrectRaw &&
-                state.mode === 'CUSTOM' &&
-                config.customConfig.scoringProfile === 'ACCURACY_NEGATIVE' &&
-                config.customConfig.negativeMarkingMilli > 0
-              ) {
-                return {
-                  ...tugBase,
-                  scoreDeltaMilli: -config.customConfig.negativeMarkingMilli,
-                };
-              }
-              return tugBase;
-            })()
+          ? scoreTugOfWarAnswer({
+              isCorrect: isCorrectRaw,
+              basePoints: question.base_points,
+              questionStartedAtMs:
+                tugParticipant.current_question_started_at_ms ?? round.started_at_ms ?? nowMs,
+              acceptedAtMs: nowMs,
+              timeLimitSec: question.time_limit_sec,
+              deadlineAtMs: round.deadline_at_ms,
+              scoringProfile:
+                state.mode === 'CUSTOM' ? config.customConfig.scoringProfile : 'ACCURACY_ONLY',
+              negativeMarkingMilli:
+                state.mode === 'CUSTOM' ? config.customConfig.negativeMarkingMilli : 0,
+            })
           : state.mode === 'COMPETITION' && state.game_type === 'LIVE_QUIZ'
             ? scoreOfficialLiveQuizAnswer({
                 isCorrect: isCorrectRaw,
@@ -3257,6 +3447,13 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       eventSeq: state.event_seq,
       currentQuestionIndex: state.current_question_index,
       questionCount: this.getQuestionCount(),
+      jumbleQuestions: Boolean(config.jumbleQuestions),
+      timerMode:
+        state.mode === 'CUSTOM' && config.customConfig.wholeQuizTimerSec
+          ? 'WHOLE_QUIZ'
+          : 'PER_QUESTION',
+      scoringProfile: config.customConfig.scoringProfile,
+      maxParticipants: config.maxParticipants,
       ...(state.game_type === 'TUG_OF_WAR'
         ? {
             questionDistributionMode: config.questionDistributionMode,
@@ -3266,6 +3463,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
           }
         : {}),
       rosterVerificationRequired: Boolean(config.requireRosterVerification),
+      usePermanentStudentRegistry: Boolean(config.usePermanentStudentRegistry),
       interruptedReason: state.interrupted_reason,
       matchDeadlineAtMs: state.match_deadline_at_ms,
       matchRemainingMsOnPause: state.match_remaining_ms_on_pause,
@@ -3292,6 +3490,117 @@ export class GameRoom extends DurableObject<WorkerEnv> {
   public async getArchiveOutboxStatus(): Promise<OutboxRow | null> {
     const rows = this.sql.exec<OutboxRow>('SELECT * FROM archive_outbox WHERE id = 1').toArray();
     return rows.length > 0 ? rows[0] : null;
+  }
+
+  /**
+   * Admin-only full participant management view (includes private Student ID, Roll Number,
+   * Branch, Section, connection/revocation status, and recent rejected join attempts).
+   */
+  public async getAdminParticipants(): Promise<{
+    readonly participants: AdminParticipantView[];
+    readonly rejectedAttempts: RejectedJoinAttemptView[];
+    readonly summary: {
+      readonly total: number;
+      readonly connected: number;
+      readonly disconnected: number;
+      readonly revoked: number;
+      readonly teamA: number;
+      readonly teamB: number;
+    };
+  }> {
+    this.getMatchStateOrThrow();
+    const connectedSet = this.reconcileAndGetConnectedPlayers();
+    const participantRows = this.sql
+      .exec<ParticipantRow>('SELECT * FROM participants ORDER BY joined_at_ms ASC')
+      .toArray();
+    const revokedRows = this.sql
+      .exec<{ principal_id: string; active_cnt: number; total_cnt: number }>(
+        `SELECT principal_id,
+                SUM(CASE WHEN revoked_at_ms IS NULL THEN 1 ELSE 0 END) AS active_cnt,
+                COUNT(*) AS total_cnt
+         FROM sessions
+         WHERE role = 'PLAYER'
+         GROUP BY principal_id`,
+      )
+      .toArray();
+    const revokedSet = new Set(
+      revokedRows.filter((r) => r.total_cnt > 0 && r.active_cnt === 0).map((r) => r.principal_id),
+    );
+
+    const participants: AdminParticipantView[] = participantRows.map((p) => {
+      const connected = connectedSet.has(p.participant_id);
+      return {
+        ...toPublicParticipant(p, connected, true),
+        studentId: p.student_id,
+        rollNumber: p.roll_number ?? null,
+        branch: p.branch ?? null,
+        section: p.section ?? null,
+        ready: p.ready === 1,
+        visibilityChangeCount: p.visibility_change_count,
+        joinedAtMs: p.joined_at_ms,
+        disconnectedAtMs: p.disconnected_at_ms ?? null,
+        revoked: revokedSet.has(p.participant_id),
+      };
+    });
+
+    const rejectedAttempts: RejectedJoinAttemptView[] = this.sql
+      .exec<JoinAttemptRow>('SELECT * FROM join_attempts ORDER BY attempt_id DESC LIMIT 50')
+      .toArray()
+      .map((a) => ({
+        attemptId: a.attempt_id,
+        studentId: a.student_id,
+        displayName: a.display_name,
+        teamId: a.team_id,
+        reasonCode: a.reason_code,
+        message: a.message,
+        attemptedAtMs: a.attempted_at_ms,
+      }));
+
+    return {
+      participants,
+      rejectedAttempts,
+      summary: {
+        total: participants.length,
+        connected: participants.filter((p) => p.connected).length,
+        disconnected: participants.filter((p) => !p.connected && !p.revoked).length,
+        revoked: participants.filter((p) => p.revoked).length,
+        teamA: participants.filter((p) => p.teamId === 'A').length,
+        teamB: participants.filter((p) => p.teamId === 'B').length,
+      },
+    };
+  }
+
+  /**
+   * Safely purges all GameRoom SQLite data, alarms, and sockets when deleting a non-active match.
+   */
+  public async deleteMatchData(): Promise<{ readonly cleaned: true }> {
+    for (const ws of this.ctx.getWebSockets()) {
+      try {
+        ws.close(1000, 'Match deleted by administrator');
+      } catch {
+        // Ignore closing errors.
+      }
+    }
+    try {
+      await this.ctx.storage.deleteAlarm();
+    } catch {
+      // Ignore if no alarm exists.
+    }
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM accepted_answers');
+      this.sql.exec('DELETE FROM sessions');
+      this.sql.exec('DELETE FROM participants');
+      this.sql.exec('DELETE FROM match_roster');
+      this.sql.exec('DELETE FROM join_attempts');
+      this.sql.exec('DELETE FROM active_round');
+      this.sql.exec('DELETE FROM idempotency_records');
+      this.sql.exec('DELETE FROM match_events');
+      this.sql.exec('DELETE FROM recovery_snapshots');
+      this.sql.exec('DELETE FROM archive_outbox');
+      this.sql.exec('DELETE FROM match_questions');
+      this.sql.exec('DELETE FROM match_state');
+    });
+    return { cleaned: true };
   }
 
   /**
@@ -3351,23 +3660,52 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       readonly prompt: string;
       readonly timeLimitSec: number;
       readonly basePoints: number;
+      readonly answeredCount: number;
+      readonly correctCount: number;
+      readonly wrongCount: number;
+      readonly avgDurationMs: number;
     }>;
   }> {
     const engine = await this.getEngineSnapshot();
     const leaderboard = this.buildLeaderboard(true);
     const outbox = await this.getArchiveOutboxStatus();
+    const aggRows = this.sql
+      .exec<{
+        question_id: string;
+        answered_cnt: number;
+        correct_cnt: number;
+        wrong_cnt: number;
+        avg_dur: number | null;
+      }>(
+        `SELECT question_id,
+                COUNT(*) AS answered_cnt,
+                SUM(CASE WHEN is_correct = 1 THEN 1 ELSE 0 END) AS correct_cnt,
+                SUM(CASE WHEN is_correct = 0 THEN 1 ELSE 0 END) AS wrong_cnt,
+                AVG(answer_duration_ms) AS avg_dur
+         FROM accepted_answers
+         GROUP BY question_id`,
+      )
+      .toArray();
+    const aggByQ = new Map(aggRows.map((r) => [r.question_id, r]));
     const questions = this.sql
       .exec<QuestionRow>('SELECT * FROM match_questions ORDER BY question_index ASC')
       .toArray()
-      .map((q) => ({
-        questionIndex: q.question_index,
-        questionId: q.question_id,
-        questionType: q.question_type ?? 'MULTIPLE_CHOICE',
-        topic: q.topic ?? null,
-        prompt: q.prompt,
-        timeLimitSec: q.time_limit_sec,
-        basePoints: q.base_points,
-      }));
+      .map((q) => {
+        const agg = aggByQ.get(q.question_id);
+        return {
+          questionIndex: q.question_index,
+          questionId: q.question_id,
+          questionType: q.question_type ?? 'MULTIPLE_CHOICE',
+          topic: q.topic ?? null,
+          prompt: q.prompt,
+          timeLimitSec: q.time_limit_sec,
+          basePoints: q.base_points,
+          answeredCount: Number(agg?.answered_cnt ?? 0),
+          correctCount: Number(agg?.correct_cnt ?? 0),
+          wrongCount: Number(agg?.wrong_cnt ?? 0),
+          avgDurationMs: Math.round(Number(agg?.avg_dur ?? 0)),
+        };
+      });
     return { engine, leaderboard, outbox, questions };
   }
 

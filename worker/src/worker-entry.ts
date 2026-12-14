@@ -13,7 +13,12 @@ import { CoordinatorError, GameCoordinator } from './durable-objects/game-coordi
 import { GameRoom, GameRoomError } from './durable-objects/game-room';
 import { QuestionBank, QuestionBankError } from './durable-objects/question-bank';
 import type { WorkerEnv } from './env';
-import { importStudents, searchStudents, type StudentRegistryEntry } from './student-registry';
+import {
+  importStudents,
+  searchStudentsWithMeta,
+  setStudentActiveStatus,
+  type StudentRegistryEntry,
+} from './student-registry';
 import {
   AdminChangePasswordRequestSchema,
   AdminLoginRequestSchema,
@@ -125,7 +130,7 @@ function withCorsHeaders(response: Response, request: Request, env: WorkerEnv): 
   headers.set('Access-Control-Allow-Origin', allowedOrigin);
   headers.set('Access-Control-Allow-Credentials', 'true');
   headers.append('Vary', 'Origin');
-  headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   headers.set('Access-Control-Max-Age', '600');
   return new Response(response.body, {
@@ -518,8 +523,19 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
         }
         if (request.method === 'GET') {
           const query = url.searchParams.get('q') ?? '';
-          const students = await searchStudents(env, query, 100);
-          return jsonResponse({ students });
+          const branch = url.searchParams.get('branch') ?? '';
+          const section = url.searchParams.get('section') ?? '';
+          const rawStatus = url.searchParams.get('status') ?? 'all';
+          const status =
+            rawStatus === 'active' || rawStatus === 'inactive' ? rawStatus : 'all';
+          const meta = await searchStudentsWithMeta(env, {
+            query,
+            branch,
+            section,
+            status,
+            limit: 150,
+          });
+          return jsonResponse(meta);
         }
         if (request.method === 'POST') {
           const body = await parseBoundedJsonBody(request, MAX_ADMIN_HTTP_BODY_BYTES);
@@ -547,6 +563,39 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
             }
             throw err;
           }
+        }
+      }
+
+      const studentStatusRoute = /^\/api\/admin\/students\/([^/]+)$/.exec(path);
+      if (studentStatusRoute && request.method === 'PATCH') {
+        await requireAdmin(request, env);
+        if (!env.STUDENT_REGISTRY) {
+          return errorResponse(
+            'STUDENT_REGISTRY_NOT_CONFIGURED',
+            'The permanent student registry is not provisioned in this environment yet.',
+            503,
+          );
+        }
+        const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+        const isActive =
+          body && typeof body === 'object' && typeof (body as { isActive?: unknown }).isActive === 'boolean'
+            ? (body as { isActive: boolean }).isActive
+            : null;
+        if (isActive === null) {
+          return errorResponse('VALIDATION_ERROR', 'Boolean isActive is required.', 400);
+        }
+        try {
+          const updated = await setStudentActiveStatus(env, decodeURIComponent(studentStatusRoute[1]), isActive);
+          if (!updated) {
+            return errorResponse('NOT_FOUND', 'Student record not found.', 404);
+          }
+          return jsonResponse({ student: updated });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : '';
+          if (message.startsWith('INVALID_STUDENT_ID:')) {
+            return errorResponse('INVALID_STUDENT_ID_FORMAT', 'Invalid Student ID format.', 400);
+          }
+          throw err;
         }
       }
 
@@ -684,6 +733,24 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
           }
           const snapshot = await getRoomStub(env, matchId).getEngineSnapshot();
           return jsonResponse({ registry: registered, engine: snapshot });
+        }
+
+        // Admin safe match deletion: DELETE /api/matches/:matchId
+        if (request.method === 'DELETE' && subPath === '') {
+          await requireAdmin(request, env);
+          const deleted = await coordinator.deleteMatch(matchId);
+          return jsonResponse(deleted);
+        }
+
+        // Admin participant management view: GET /api/matches/:matchId/participants
+        if (request.method === 'GET' && subPath === 'participants') {
+          await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const data = await getRoomStub(env, matchId).getAdminParticipants();
+          return jsonResponse(data);
         }
 
         // Admin host session bootstrap: POST /api/matches/:matchId/host-session
