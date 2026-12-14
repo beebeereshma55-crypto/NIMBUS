@@ -196,6 +196,24 @@ export async function searchStudents(
   return res.students;
 }
 
+export async function updateStudentDetails(
+  env: WorkerEnv,
+  rawStudentId: string,
+  details: Omit<StudentRegistryEntry, 'studentId'>,
+): Promise<StudentRegistryRow | null> {
+  const studentId = normalizeStudentId(rawStudentId);
+  if (!STUDENT_ID_REGEX.test(studentId)) throw new Error(`INVALID_STUDENT_ID:${studentId}`);
+  const normalized = normalizeStudentEntry({ studentId, ...details });
+  const db = database(env);
+  const now = Date.now();
+  await db.prepare(
+    `UPDATE students SET full_name = ?1, roll_number = ?2, branch = ?3, section = ?4, updated_at_ms = ?5
+     WHERE student_id = ?6`,
+  ).bind(normalized.fullName, normalized.rollNumber ?? null, normalized.branch ?? null,
+    normalized.section ?? null, now, studentId).run();
+  return getStudentById(env, studentId);
+}
+
 export async function setStudentActiveStatus(
   env: WorkerEnv,
   rawStudentId: string,
