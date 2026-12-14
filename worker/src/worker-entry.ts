@@ -574,8 +574,16 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
         const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
         if (!body || typeof body !== 'object' || Array.isArray(body)) return errorResponse('VALIDATION_ERROR', 'Student details object is required.', 400);
         const input = body as Record<string, unknown>;
-        if ('studentId' in input || 'isActive' in input) return errorResponse('VALIDATION_ERROR', 'Student ID and status cannot be changed through the edit form.', 400);
+        const editableFields = new Set(['fullName', 'rollNumber', 'branch', 'section']);
+        if (Object.keys(input).some((key) => !editableFields.has(key))) {
+          return errorResponse('VALIDATION_ERROR', 'Only full name, roll number, branch, and section can be edited. Student ID and status are immutable here.', 400);
+        }
         if (typeof input.fullName !== 'string') return errorResponse('VALIDATION_ERROR', 'Full name is required.', 400);
+        for (const field of ['rollNumber', 'branch', 'section'] as const) {
+          if (field in input && typeof input[field] !== 'string') {
+            return errorResponse('VALIDATION_ERROR', `${field} must be a string.`, 400);
+          }
+        }
         try {
           const student = await updateStudentDetails(env, decodeURIComponent(studentStatusRoute[1]), {
             fullName: input.fullName,
