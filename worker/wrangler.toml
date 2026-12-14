@@ -87,6 +87,12 @@ class_name = "GameRoom"
 name = "QUESTION_BANK"
 class_name = "QuestionBank"
 
+[[env.production.d1_databases]]
+binding = "STUDENT_REGISTRY"
+database_name = "nimbus-students"
+database_id = "c7d493d8-4e1f-4227-ab0c-30ac9116a7b8"
+migrations_dir = "migrations"
+
 [[env.production.migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameCoordinator", "GameRoom"]
