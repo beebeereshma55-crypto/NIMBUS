@@ -9,6 +9,9 @@ export interface WorkerEnv extends WorkerAwsEnv {
   readonly GAME_ROOM: DurableObjectNamespace;
   readonly QUESTION_BANK?: DurableObjectNamespace;
 
+  /** Optional until the Cloudflare D1 database and binding are provisioned. */
+  readonly STUDENT_REGISTRY?: D1Database;
+
   /**
    * Secret key used to sign and verify HttpOnly administrator session cookies.
    * Must be injected via `wrangler secret put ADMIN_AUTH_SECRET` or `.dev.vars` locally.
