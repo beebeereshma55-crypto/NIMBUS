@@ -39,12 +39,13 @@ export function ParticipantManagementPanel({
 
   // Search & filters
   const [query, setQuery] = useState('');
-  const [statusFilter, setStatusFilter] = useState<'ALL' | 'CONNECTED' | 'DISCONNECTED' | 'REVOKED'>('ALL');
+  const [statusFilter, setStatusFilter] = useState<'ALL' | 'CONNECTED' | 'DISCONNECTED' | 'REVOKED' | 'REMOVED'>('ALL');
   const [branchFilter, setBranchFilter] = useState('ALL');
   const [sectionFilter, setSectionFilter] = useState('ALL');
   const [teamFilter, setTeamFilter] = useState<'ALL' | 'A' | 'B'>('ALL');
 
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
+  const [confirmRemoveId, setConfirmRemoveId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
   const [removingId, setRemovingId] = useState<string | null>(null);
   const [showRejected, setShowRejected] = useState(false);
@@ -86,7 +87,12 @@ export function ParticipantManagementPanel({
   const filtered = useMemo<readonly AdminParticipantView[]>(() => {
     const q = query.trim().toLowerCase();
     return (data?.participants ?? []).filter((p) => {
-      if (statusFilter !== 'ALL' && p.connectionStatus !== statusFilter) return false;
+      if (statusFilter === 'REMOVED') {
+        if (!p.removed) return false;
+      } else {
+        if (p.removed) return false;
+        if (statusFilter !== 'ALL' && p.connectionStatus !== statusFilter) return false;
+      }
       if (branchFilter !== 'ALL' && (p.branch ?? '') !== branchFilter) return false;
       if (sectionFilter !== 'ALL' && (p.section ?? '') !== sectionFilter) return false;
       if (teamFilter !== 'ALL' && p.teamId !== teamFilter) return false;
@@ -116,6 +122,7 @@ export function ParticipantManagementPanel({
     try {
       if (restore) await api.restoreWaitingRoomParticipant(matchId, p.participantId);
       else await api.removeWaitingRoomParticipant(matchId, p.participantId);
+      setConfirmRemoveId(null);
       await loadParticipants();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Unable to update participant access.');
@@ -218,6 +225,7 @@ export function ParticipantManagementPanel({
           <option value="CONNECTED">Online Only</option>
           <option value="DISCONNECTED">Offline Only</option>
           <option value="REVOKED">Revoked Only</option>
+          <option value="REMOVED">Removed Only</option>
         </select>
 
         {branches.length > 0 && (
@@ -346,11 +354,7 @@ export function ParticipantManagementPanel({
                   ) : data?.status === 'LOBBY' ? (
                     <Button type="button" size="sm" variant="danger" loading={removingId === p.participantId}
                       disabled={removingId !== null}
-                      onClick={() => {
-                        if (window.confirm(`Remove ${p.displayName} from this waiting room? They will be disconnected and cannot rejoin until restored.`)) {
-                          void changeRemoval(p, false);
-                        }
-                      }}>Remove</Button>
+                      onClick={() => setConfirmRemoveId(p.participantId)}>Remove</Button>
                   ) : confirmRevokeId === p.participantId ? (
                     <div className="inline-flex items-center gap-1.5">
                       <Button
@@ -401,6 +405,48 @@ export function ParticipantManagementPanel({
           </tbody>
         </table>
       </div>
+
+      {/* Accessible waiting-room removal confirmation */}
+      {confirmRemoveId && data?.status === 'LOBBY' && (() => {
+        const participant = data.participants.find((item) => item.participantId === confirmRemoveId);
+        if (!participant) return null;
+        return (
+          <div
+            className="fixed inset-0 z-[100] flex items-center justify-center bg-black/70 p-4 backdrop-blur-sm"
+            onKeyDown={(event) => {
+              if (event.key === 'Escape') setConfirmRemoveId(null);
+            }}
+          >
+            <div
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="remove-participant-title"
+              aria-describedby="remove-participant-description"
+              className="w-full max-w-md rounded-2xl border border-rose-500/30 bg-[#0b1224] p-5 shadow-2xl"
+            >
+              <h4 id="remove-participant-title" className="text-base font-bold text-white">Remove participant?</h4>
+              <p id="remove-participant-description" className="mt-2 text-sm text-slate-300">
+                {participant.displayName} will be disconnected from this waiting room and cannot rejoin until an administrator restores access.
+              </p>
+              <div className="mt-5 flex justify-end gap-2">
+                <Button type="button" size="sm" variant="ghost" onClick={() => setConfirmRemoveId(null)}>
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  loading={removingId === participant.participantId}
+                  disabled={removingId !== null}
+                  onClick={() => void changeRemoval(participant, false)}
+                >
+                  Remove participant
+                </Button>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Collapsible Unauthorized / Rejected Join Attempts Audit Panel */}
       {data && data.rejectedJoinAttempts.length > 0 && (
