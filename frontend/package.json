@@ -1,0 +1,34 @@
+{
+  "name": "nimbus-frontend",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "NIMBUS real-time multiplayer competition frontend (Cloudflare Pages + React + Vite PWA)",
+  "scripts": {
+    "dev": "vite --host 0.0.0.0 --port 3000",
+    "build": "tsc --noEmit && vite build",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test src/lib/*.test.ts",
+    "preview": "vite preview --host 0.0.0.0 --port 3000"
+  },
+  "dependencies": {
+    "lucide-react": "^0.511.0",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "react-router-dom": "^7.6.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@tailwindcss/vite": "^4.1.8",
+    "@types/react": "^19.1.6",
+    "@types/react-dom": "^19.1.5",
+    "@vitejs/plugin-react": "^4.5.0",
+    "tailwindcss": "^4.1.8",
+    "tsx": "4.23.16",
+    "typescript": "^5.9.3",
+    "@unplugin-pwa/vite": "0.0.13",
+    "magicast": "^0.5.5",
+    "rolldown": "^1.5.0",
+    "vite": "^6.3.5"
+  }
+}

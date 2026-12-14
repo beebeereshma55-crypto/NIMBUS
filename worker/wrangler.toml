@@ -18,9 +18,17 @@ class_name = "GameCoordinator"
 name = "GAME_ROOM"
 class_name = "GameRoom"
 
+[[durable_objects.bindings]]
+name = "QUESTION_BANK"
+class_name = "QuestionBank"
+
 [[migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[[migrations]]
+tag = "v2"
+new_sqlite_classes = ["QuestionBank"]
 
 # Non-secret local/dev defaults only.
 # Secrets (AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY, ADMIN_AUTH_SECRET) must ONLY
@@ -31,7 +39,7 @@ AWS_REGION = "ap-southeast-2"
 DYNAMODB_MATCHES_TABLE = "dev-nimbus-matches"
 DYNAMODB_PARTICIPANTS_TABLE = "dev-nimbus-participants"
 DYNAMODB_ANSWERS_TABLE = "dev-nimbus-answers"
-ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+ALLOWED_ORIGINS = "http://localhost:3000,http://127.0.0.1:3000,http://localhost:5173,http://127.0.0.1:5173"
 
 [env.staging]
 name = "nimbus-realtime-worker-staging"
@@ -44,9 +52,17 @@ class_name = "GameCoordinator"
 name = "GAME_ROOM"
 class_name = "GameRoom"
 
+[[env.staging.durable_objects.bindings]]
+name = "QUESTION_BANK"
+class_name = "QuestionBank"
+
 [[env.staging.migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[[env.staging.migrations]]
+tag = "v2"
+new_sqlite_classes = ["QuestionBank"]
 
 [env.staging.vars]
 NIMBUS_ENV = "staging"
@@ -67,9 +83,23 @@ class_name = "GameCoordinator"
 name = "GAME_ROOM"
 class_name = "GameRoom"
 
+[[env.production.durable_objects.bindings]]
+name = "QUESTION_BANK"
+class_name = "QuestionBank"
+
+[[env.production.d1_databases]]
+binding = "STUDENT_REGISTRY"
+database_name = "nimbus-students"
+database_id = "c7d493d8-4e1f-4227-ab0c-30ac9116a7b8"
+migrations_dir = "migrations"
+
 [[env.production.migrations]]
 tag = "v1"
 new_sqlite_classes = ["GameCoordinator", "GameRoom"]
+
+[[env.production.migrations]]
+tag = "v2"
+new_sqlite_classes = ["QuestionBank"]
 
 [env.production.vars]
 NIMBUS_ENV = "production"
@@ -77,4 +107,4 @@ AWS_REGION = "ap-southeast-2"
 DYNAMODB_MATCHES_TABLE = "production-nimbus-matches"
 DYNAMODB_PARTICIPANTS_TABLE = "production-nimbus-participants"
 DYNAMODB_ANSWERS_TABLE = "production-nimbus-answers"
-ALLOWED_ORIGINS = ""
+ALLOWED_ORIGINS = "https://aws-nimbus-quiz-game.pages.dev"

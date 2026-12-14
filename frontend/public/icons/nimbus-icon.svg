@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" fill="none">
+  <rect width="512" height="512" rx="112" fill="#070b14" />
+  <rect x="16" y="16" width="480" height="480" rx="98" stroke="#1e293b" stroke-width="8" />
+  <path
+    d="M132 372V140h54l140 168V140h54v232h-54L186 204v168h-54Z"
+    fill="url(#nimbus-grad)"
+  />
+  <defs>
+    <linearGradient id="nimbus-grad" x1="132" y1="140" x2="380" y2="372" gradientUnits="userSpaceOnUse">
+      <stop stop-color="#22d3ee" />
+      <stop offset="1" stop-color="#f59e0b" />
+    </linearGradient>
+  </defs>
+</svg>

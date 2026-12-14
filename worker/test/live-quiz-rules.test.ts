@@ -1,7 +1,9 @@
 import {
+  evaluateExactMatchAnswer,
   isAnswerRevealVisibleForPolicy,
   isRankedTie,
   isScoreVisibleForPolicy,
+  normalizeExactMatchAnswer,
   OFFICIAL_LIVE_QUIZ_BASE_POINTS,
   OFFICIAL_LIVE_QUIZ_MAX_PLAYERS,
   resolveLiveQuizMatchRules,
@@ -330,5 +332,123 @@ describe('Phase 4 Live Quiz Rules (Competition Mode vs Custom Mode)', () => {
         resultsPublished: true,
       }),
     ).toBe(true);
+    expect(
+      isScoreVisibleForPolicy({
+        policy: 'WINNERS_ONLY',
+        matchStatus: 'COMPLETED',
+        resultsPublished: false,
+      }),
+    ).toBe(false);
+    expect(
+      isScoreVisibleForPolicy({
+        policy: 'WINNERS_ONLY',
+        matchStatus: 'COMPLETED',
+        resultsPublished: true,
+      }),
+    ).toBe(true);
+    expect(
+      isAnswerRevealVisibleForPolicy({
+        policy: 'WINNERS_ONLY',
+        matchStatus: 'COMPLETED',
+        resultsPublished: true,
+      }),
+    ).toBe(true);
+  });
+
+  test('supports all four established scoring profiles in Custom Mode and exact-match normalization', () => {
+    // 1. Accuracy Only
+    const accOnlyRules = resolveLiveQuizMatchRules({
+      gameType: 'LIVE_QUIZ',
+      mode: 'CUSTOM',
+      resultRevealPolicy: 'IMMEDIATE',
+      questions: [{ ...makeOfficialQuestions(60, 1)[0], basePoints: 200, timeLimitSec: 40 }],
+      config: { customConfig: { scoringProfile: 'ACCURACY_ONLY' } },
+    });
+    expect(accOnlyRules.custom.scoringProfile).toBe('ACCURACY_ONLY');
+    expect(
+      scoreCustomLiveQuizAnswer({
+        isCorrect: true,
+        serverNowMs: 10_000,
+        deadlineAtMs: 40_000,
+        timeLimitSec: 40,
+        basePoints: 200,
+        custom: accOnlyRules.custom,
+      }).scoreDeltaMilli,
+    ).toBe(200_000);
+
+    // 2. Accuracy + Speed
+    const accSpeedRules = resolveLiveQuizMatchRules({
+      gameType: 'LIVE_QUIZ',
+      mode: 'CUSTOM',
+      resultRevealPolicy: 'IMMEDIATE',
+      questions: [{ ...makeOfficialQuestions(60, 1)[0], basePoints: 200, timeLimitSec: 40 }],
+      config: { customConfig: { scoringProfile: 'ACCURACY_PLUS_SPEED' } },
+    });
+    expect(
+      scoreCustomLiveQuizAnswer({
+        isCorrect: true,
+        serverNowMs: 10_000,
+        deadlineAtMs: 40_000,
+        timeLimitSec: 40,
+        basePoints: 200,
+        custom: accSpeedRules.custom,
+      }).scoreDeltaMilli,
+    ).toBe(230_000);
+
+    // 3. Official PDF Scoring (500 + remaining whole sec; example: 60s @ 6s elapsed -> 554, @ 54s -> 506)
+    const start = 1_796_900_000_000;
+    const deadline60 = start + 60_000;
+    expect(
+      scoreOfficialLiveQuizAnswer({
+        isCorrect: true,
+        serverNowMs: start + 6_000,
+        deadlineAtMs: deadline60,
+        timeLimitSec: 60,
+      }).scoreDeltaMilli,
+    ).toBe(554_000);
+    expect(
+      scoreOfficialLiveQuizAnswer({
+        isCorrect: true,
+        serverNowMs: start + 54_000,
+        deadlineAtMs: deadline60,
+        timeLimitSec: 60,
+      }).scoreDeltaMilli,
+    ).toBe(506_000);
+
+    // 4. Accuracy + Negative Marking
+    const accNegRules = resolveLiveQuizMatchRules({
+      gameType: 'LIVE_QUIZ',
+      mode: 'CUSTOM',
+      resultRevealPolicy: 'IMMEDIATE',
+      questions: [{ ...makeOfficialQuestions(60, 1)[0], basePoints: 200, timeLimitSec: 40 }],
+      config: {
+        customConfig: { scoringProfile: 'ACCURACY_NEGATIVE', negativeMarkingMilli: 75_000 },
+      },
+    });
+    expect(
+      scoreCustomLiveQuizAnswer({
+        isCorrect: false,
+        serverNowMs: 10_000,
+        deadlineAtMs: 40_000,
+        timeLimitSec: 40,
+        basePoints: 200,
+        custom: accNegRules.custom,
+      }).scoreDeltaMilli,
+    ).toBe(-75_000);
+
+    // Exact-match normalization
+    expect(normalizeExactMatchAnswer('  Consistent   HASHING \n')).toBe('consistent hashing');
+    expect(
+      evaluateExactMatchAnswer({
+        submittedText: '  CONSISTENT   hashing  ',
+        acceptedAnswers: ['Consistent Hashing', 'hash ring'],
+      }),
+    ).toBe(true);
+    expect(
+      evaluateExactMatchAnswer({
+        submittedText: '   ',
+        acceptedAnswers: ['Consistent Hashing'],
+      }),
+    ).toBe(false);
   });
 });

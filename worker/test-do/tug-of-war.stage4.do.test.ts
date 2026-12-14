@@ -8,24 +8,11 @@ import {
 } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
 import type { ArchiveMatchInput } from '../src/archive/types';
-import { signAdminToken } from '../src/auth/admin-auth';
 import type { GameRoom } from '../src/durable-objects/game-room';
 import { WS_PROTOCOL_VERSION } from '../src/protocol/ws-protocol';
+import { adminHeaders } from './test-admin-auth';
 
 const activeSockets: WebSocket[] = [];
-
-async function adminHeaders(adminId = 'admin_tug_s4'): Promise<HeadersInit> {
-  const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
-  const token = await signAdminToken({
-    adminId,
-    secret,
-    expiresAtMs: Date.now() + 180_000,
-  });
-  return {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
 
 function makeTugQuestions(count = 3, timeLimitSec = 60, basePoints = 100) {
   return Array.from({ length: count }, (_, idx) => ({

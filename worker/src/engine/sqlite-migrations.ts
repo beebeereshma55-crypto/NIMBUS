@@ -54,6 +54,56 @@ export const COORDINATOR_MIGRATIONS: readonly SqlMigration[] = [
       );`,
     ],
   },
+  {
+    version: 2,
+    description: 'Add admin token revocation list and durable Tug unique allocation rotation counter',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS revoked_admin_tokens (
+        token_key TEXT PRIMARY KEY,
+        admin_id TEXT NOT NULL,
+        revoked_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_revoked_admin_expires
+        ON revoked_admin_tokens (expires_at_ms ASC);`,
+      `CREATE TABLE IF NOT EXISTS coordinator_counters (
+        name TEXT PRIMARY KEY,
+        value INTEGER NOT NULL
+      );`,
+    ],
+  },
+  {
+    version: 3,
+    description: 'Add single-administrator password credential, server-side sessions, and persistent login rate limits',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS admin_credentials (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        admin_id TEXT NOT NULL,
+        password_hash TEXT NOT NULL,
+        password_version INTEGER NOT NULL DEFAULT 1,
+        initialized_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE TABLE IF NOT EXISTS admin_sessions (
+        session_id TEXT PRIMARY KEY,
+        session_token_hash TEXT NOT NULL UNIQUE,
+        admin_id TEXT NOT NULL,
+        password_version INTEGER NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        expires_at_ms INTEGER NOT NULL,
+        revoked_at_ms INTEGER
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_admin_sessions_expires
+        ON admin_sessions (expires_at_ms ASC);`,
+      `CREATE TABLE IF NOT EXISTS admin_login_rate_limits (
+        rate_key TEXT PRIMARY KEY,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        window_started_at_ms INTEGER NOT NULL,
+        locked_until_ms INTEGER NOT NULL DEFAULT 0,
+        updated_at_ms INTEGER NOT NULL
+      );`,
+    ],
+  },
 ];
 
 /**
@@ -87,7 +137,7 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
           status IN ('CREATED', 'LOBBY', 'IN_PROGRESS', 'PAUSED', 'INTERRUPTED', 'COMPLETED', 'CANCELLED')
         ),
         result_reveal_policy TEXT NOT NULL CHECK (
-          result_reveal_policy IN ('IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH')
+          result_reveal_policy IN ('IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH', 'WINNERS_ONLY')
         ),
         results_published INTEGER NOT NULL DEFAULT 0 CHECK (results_published IN (0, 1)),
         results_published_at_ms INTEGER,
@@ -237,6 +287,128 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
       `ALTER TABLE participants ADD COLUMN current_step_index INTEGER NOT NULL DEFAULT 0;`,
       `ALTER TABLE participants ADD COLUMN current_question_started_at_ms INTEGER;`,
       `ALTER TABLE participants ADD COLUMN disconnected_at_ms INTEGER;`,
+    ],
+  },
+  {
+    version: 5,
+    description: 'Add question_type, accepted_answers_json, and topic to match_questions',
+    statements: [
+      `ALTER TABLE match_questions ADD COLUMN question_type TEXT NOT NULL DEFAULT 'MULTIPLE_CHOICE';`,
+      `ALTER TABLE match_questions ADD COLUMN accepted_answers_json TEXT;`,
+      `ALTER TABLE match_questions ADD COLUMN topic TEXT;`,
+    ],
+  },
+  {
+    version: 6,
+    description: 'Relax match_state result_reveal_policy check constraint to include WINNERS_ONLY',
+    statements: [
+      `CREATE TABLE match_state_v6 (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        match_id TEXT NOT NULL UNIQUE,
+        title TEXT NOT NULL,
+        game_type TEXT NOT NULL CHECK (game_type IN ('LIVE_QUIZ', 'TUG_OF_WAR')),
+        mode TEXT NOT NULL CHECK (mode IN ('COMPETITION', 'CUSTOM')),
+        status TEXT NOT NULL CHECK (
+          status IN ('CREATED', 'LOBBY', 'IN_PROGRESS', 'PAUSED', 'INTERRUPTED', 'COMPLETED', 'CANCELLED')
+        ),
+        result_reveal_policy TEXT NOT NULL CHECK (
+          result_reveal_policy IN ('IMMEDIATE', 'SCORE_ONLY', 'AFTER_MATCH_END', 'AFTER_ADMIN_PUBLISH', 'WINNERS_ONLY')
+        ),
+        results_published INTEGER NOT NULL DEFAULT 0 CHECK (results_published IN (0, 1)),
+        results_published_at_ms INTEGER,
+        published_version INTEGER NOT NULL DEFAULT 0,
+        created_by_admin_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        started_at_ms INTEGER,
+        completed_at_ms INTEGER,
+        paused_at_ms INTEGER,
+        interrupted_reason TEXT,
+        event_seq INTEGER NOT NULL DEFAULT 0,
+        current_question_index INTEGER NOT NULL DEFAULT -1,
+        config_json TEXT NOT NULL,
+        coordinator_sync_pending INTEGER NOT NULL DEFAULT 0,
+        leaderboard_dirty INTEGER NOT NULL DEFAULT 0,
+        match_deadline_at_ms INTEGER,
+        match_remaining_ms_on_pause INTEGER
+      );`,
+      `INSERT INTO match_state_v6 SELECT
+        id, match_id, title, game_type, mode, status, result_reveal_policy,
+        results_published, results_published_at_ms, published_version,
+        created_by_admin_id, created_at_ms, started_at_ms, completed_at_ms,
+        paused_at_ms, interrupted_reason, event_seq, current_question_index,
+        config_json, coordinator_sync_pending, leaderboard_dirty,
+        match_deadline_at_ms, match_remaining_ms_on_pause
+      FROM match_state;`,
+      `DROP TABLE match_state;`,
+      `ALTER TABLE match_state_v6 RENAME TO match_state;`,
+    ],
+  },
+  {
+    version: 7,
+    description: 'Add private match_roster table for authorized CSE/AIML student identity verification',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS match_roster (
+        student_id TEXT PRIMARY KEY,
+        full_name TEXT NOT NULL,
+        roll_number TEXT,
+        branch TEXT,
+        section TEXT,
+        verified_participant_id TEXT
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_match_roster_verified
+        ON match_roster (verified_participant_id);`,
+    ],
+  },
+  {
+    version: 8,
+    description: 'Add private participant registry metadata columns and join attempt audit log',
+    statements: [
+      `ALTER TABLE participants ADD COLUMN roll_number TEXT;`,
+      `ALTER TABLE participants ADD COLUMN branch TEXT;`,
+      `ALTER TABLE participants ADD COLUMN section TEXT;`,
+      `CREATE TABLE IF NOT EXISTS join_attempts (
+        attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        team_id TEXT,
+        reason_code TEXT NOT NULL,
+        message TEXT NOT NULL,
+        attempted_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_join_attempts_time
+        ON join_attempts (attempted_at_ms DESC);`,
+    ],
+  },
+  {
+    version: 9,
+    description: 'Add waiting-room participant removal and restoration audit fields',
+    statements: [
+      `ALTER TABLE participants ADD COLUMN removed_at_ms INTEGER;`,
+      `ALTER TABLE participants ADD COLUMN removed_by_admin_id TEXT;`,
+    ],
+  },
+];
+
+/**
+ * Versioned SQLite migrations for the singleton QuestionBank Durable Object.
+ */
+export const QUESTION_BANK_MIGRATIONS: readonly SqlMigration[] = [
+  {
+    version: 1,
+    description: 'Initial QuestionBank SQLite packs table',
+    statements: [
+      `CREATE TABLE IF NOT EXISTS question_packs (
+        pack_id TEXT PRIMARY KEY,
+        title TEXT NOT NULL,
+        topic TEXT NOT NULL,
+        questions_json TEXT NOT NULL,
+        question_count INTEGER NOT NULL,
+        created_by_admin_id TEXT NOT NULL,
+        created_at_ms INTEGER NOT NULL,
+        updated_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_question_packs_updated
+        ON question_packs (updated_at_ms DESC);`,
     ],
   },
 ];

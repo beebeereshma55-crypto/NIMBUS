@@ -1,43 +1,74 @@
-import { useMemo, useRef, useState, type ChangeEvent } from 'react';
-import { ArrowLeft, Download, FileJson, Plus, Save, Trash2, Upload } from 'lucide-react';
-import { Link } from 'react-router-dom';
+import { ArrowLeft, LogOut, ShieldCheck } from 'lucide-react';
+import { Link, useNavigate } from 'react-router-dom';
+import { QuestionBankWorkspace } from '../components/admin/QuestionBankWorkspace';
 import { AppShell } from '../components/layout/AppShell';
 import { Button } from '../components/ui/Button';
-import { Input } from '../components/ui/Input';
-import { MatchQuestionSchema, type LocalQuestionPack, type MatchQuestionInput } from '../contracts/api';
+import { StatusBadge } from '../components/ui/StatusBadge';
+import {
+  clearAdminSession,
+  getAdminPrincipal,
+} from '../lib/admin-session';
+import { NimbusApiClient } from '../lib/api-client';
 
-const STORAGE_KEY = 'nimbus.question-packs.v1';
-const makeId = () => crypto.randomUUID();
-const blankQuestion = (index:number):MatchQuestionInput => ({
- questionId: `question_${makeId().replaceAll('-','').slice(0,12)}`,
- orderIndex:index,prompt:'',options:[{optionId:'a',label:''},{optionId:'b',label:''},{optionId:'c',label:''},{optionId:'d',label:''}],
- correctOptionId:'a',explanation:'',timeLimitSec:60,basePoints:500,
-});
-function readPacks():LocalQuestionPack[]{try{const value=JSON.parse(localStorage.getItem(STORAGE_KEY)||'[]');return Array.isArray(value)?value:[];}catch{return[];}}
-export function QuestionPacksPage(){
- const [packs,setPacks]=useState<LocalQuestionPack[]>(readPacks);
- const [activeId,setActiveId]=useState<string|null>(packs[0]?.packId??null);
- const [title,setTitle]=useState('Untitled question pack');
- const [topic,setTopic]=useState('General');
- const [questions,setQuestions]=useState<MatchQuestionInput[]>([blankQuestion(0)]);
- const [errors,setErrors]=useState<string[]>([]);
- const [notice,setNotice]=useState('');
- const fileRef=useRef<HTMLInputElement>(null);
- const activePack=packs.find(p=>p.packId===activeId)??null;
- const validCount=useMemo(()=>questions.filter(q=>MatchQuestionSchema.safeParse(q).success).length,[questions]);
- function persist(next:LocalQuestionPack[]){setPacks(next);localStorage.setItem(STORAGE_KEY,JSON.stringify(next));}
- function selectPack(pack:LocalQuestionPack){setActiveId(pack.packId);setTitle(pack.title);setTopic(pack.topic);setQuestions(pack.questions.map(q=>({...q,options:q.options.map(o=>({...o}))})));setErrors([]);setNotice('');}
- function newPack(){setActiveId(null);setTitle('Untitled question pack');setTopic('General');setQuestions([blankQuestion(0)]);setErrors([]);setNotice('New pack draft. Save it to keep it in this browser.');}
- function updateQuestion(index:number,patch:Partial<MatchQuestionInput>){setQuestions(current=>current.map((q,i)=>i===index?{...q,...patch}:q));}
- function updateOption(qi:number,oi:number,label:string){setQuestions(current=>current.map((q,i)=>i===qi?{...q,options:q.options.map((o,j)=>j===oi?{...o,label}:o)}:q));}
- function save(){const normalized=questions.map((q,i)=>({...q,orderIndex:i,prompt:q.prompt.trim(),options:q.options.map(o=>({...o,label:o.label.trim()})),explanation:q.explanation.trim()}));const found=normalized.flatMap((q,i)=>{const result=MatchQuestionSchema.safeParse(q);return result.success?[]:result.error.issues.map(issue=>`Question ${i+1}: ${issue.path.join('.')} — ${issue.message}`)});setErrors(found);if(found.length)return;const pack:LocalQuestionPack={packId:activeId??makeId(),title:title.trim(),topic:topic.trim()||'General',updatedAtIso:new Date().toISOString(),questions:normalized};const next=[pack,...packs.filter(p=>p.packId!==pack.packId)];persist(next);setActiveId(pack.packId);setNotice('Question pack saved in this browser.');}
- function removePack(id:string){const next=packs.filter(p=>p.packId!==id);persist(next);if(activeId===id)newPack();setNotice('Pack deleted from this browser.');}
- function exportPack(){const payload={format:'NIMBUS_QUESTION_PACK_V1',pack:{packId:activeId??makeId(),title,topic,updatedAtIso:new Date().toISOString(),questions}};const blob=new Blob([JSON.stringify(payload,null,2)],{type:'application/json'});const url=URL.createObjectURL(blob);const a=document.createElement('a');a.href=url;a.download=`${title.trim().replace(/[^a-z0-9-_]+/gi,'-').toLowerCase()||'nimbus-pack'}.json`;a.click();URL.revokeObjectURL(url);}
- async function importFile(event:ChangeEvent<HTMLInputElement>){const file=event.target.files?.[0];if(!file)return;try{if(file.size>2*1024*1024)throw new Error('File is larger than 2 MB.');const raw=JSON.parse(await file.text());const candidate=raw?.pack??raw;const parsed=Array.isArray(candidate)?candidate:candidate?.questions;if(!Array.isArray(parsed)||parsed.length<1||parsed.length>500)throw new Error('Expected 1–500 questions in a NIMBUS pack JSON file.');const checked=parsed.map((q:unknown,i:number)=>MatchQuestionSchema.parse({...q,orderIndex:i}));setActiveId(null);setTitle(typeof candidate.title==='string'?candidate.title:file.name.replace(/\.json$/i,''));setTopic(typeof candidate.topic==='string'?candidate.topic:'Imported');setQuestions(checked);setErrors([]);setNotice(`Imported ${checked.length} validated questions. Save the pack to keep it.`);}catch(error){setErrors([error instanceof Error?error.message:'Could not import this file.']);}finally{event.target.value='';}}
- return <AppShell><div className="mx-auto max-w-6xl"><Link to="/admin" className="mb-5 inline-flex items-center gap-2 text-xs font-semibold text-slate-400 hover:text-cyan-200"><ArrowLeft className="h-4 w-4"/> Back to admin</Link><div className="mb-6 flex flex-wrap items-end justify-between gap-3"><div><p className="text-[10px] font-bold uppercase tracking-[.22em] text-cyan-200">Content studio</p><h1 className="mt-2 text-3xl font-black text-white">Question library</h1><p className="mt-2 max-w-xl text-sm text-slate-400">Create, validate, organize and exchange question packs for NIMBUS competitions.</p></div><div className="flex flex-wrap gap-2"><input ref={fileRef} type="file" accept="application/json,.json" className="hidden" onChange={e=>void importFile(e)}/><Button variant="secondary" size="sm" onClick={()=>fileRef.current?.click()} leftIcon={<Upload className="h-4 w-4"/>}>Import JSON</Button><Button size="sm" onClick={newPack} leftIcon={<Plus className="h-4 w-4"/>}>New pack</Button></div></div>
- <div className="grid gap-5 lg:grid-cols-[280px_1fr]"><aside className="rounded-2xl border border-white/10 bg-slate-950/65 p-4"><div className="mb-3 flex items-center justify-between"><h2 className="text-sm font-bold text-white">Saved packs</h2><span className="text-[10px] text-slate-500">{packs.length}</span></div>{packs.length===0?<p className="rounded-xl border border-dashed border-white/10 p-4 text-xs leading-5 text-slate-500">No saved packs yet. Create your first pack or import a JSON file.</p>:<div className="space-y-2">{packs.map(pack=><button key={pack.packId} onClick={()=>selectPack(pack)} className={['w-full rounded-xl border p-3 text-left',activeId===pack.packId?'border-cyan-300/35 bg-cyan-300/10':'border-white/10 bg-white/[.025]'].join(' ')}><b className="block truncate text-xs text-slate-100">{pack.title}</b><span className="mt-1 block text-[10px] text-slate-500">{pack.topic} · {pack.questions.length} questions</span></button>)}</div>}<p className="mt-4 text-[10px] leading-4 text-amber-200/70">Saved packs are stored only in this browser on this device. They are not uploaded to the server.</p></aside>
- <section className="min-w-0 rounded-2xl border border-white/10 bg-slate-950/65 p-4 sm:p-6"><div className="grid gap-3 sm:grid-cols-2"><Input label="Pack title" value={title} onChange={e=>setTitle(e.target.value)} maxLength={120} required/><Input label="Topic / subject" value={topic} onChange={e=>setTopic(e.target.value)} maxLength={80}/></div><div className="mt-5 flex flex-wrap items-center justify-between gap-2"><div><h2 className="text-sm font-bold text-white">Questions</h2><p className="mt-1 text-[10px] text-slate-500">{questions.length} total · {validCount} valid so far · maximum 500</p></div><Button size="sm" variant="secondary" disabled={questions.length>=500} onClick={()=>setQuestions(current=>[...current,blankQuestion(current.length)])} leftIcon={<Plus className="h-4 w-4"/>}>Add question</Button></div>
- <div className="mt-4 space-y-4">{questions.map((q,i)=><article key={q.questionId} className="rounded-xl border border-white/10 bg-[#080d19] p-4"><div className="mb-3 flex items-center justify-between"><span className="text-[10px] font-bold uppercase tracking-wider text-cyan-200">Question {i+1}</span><button type="button" onClick={()=>setQuestions(current=>current.filter((_,j)=>j!==i).map((x,j)=>({...x,orderIndex:j})))} disabled={questions.length===1} className="inline-flex items-center gap-1 text-[10px] text-rose-300 disabled:opacity-30"><Trash2 className="h-3 w-3"/> Remove</button></div><label className="mb-1 block text-[11px] font-semibold text-slate-300">Question prompt</label><textarea value={q.prompt} onChange={e=>updateQuestion(i,{prompt:e.target.value})} rows={2} maxLength={4000} className="w-full rounded-lg border border-white/10 bg-slate-950 p-3 text-sm text-white outline-none focus:border-cyan-300/40"/><div className="mt-3 grid gap-3 sm:grid-cols-2">{q.options.map((option,j)=><div key={option.optionId}><label className="mb-1 block text-[10px] text-slate-400">Option {option.optionId.toUpperCase()}</label><input value={option.label} maxLength={1000} onChange={e=>updateOption(i,j,e.target.value)} className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 text-xs text-white outline-none focus:border-cyan-300/40"/></div>)}</div><div className="mt-3 grid gap-3 sm:grid-cols-3"><div><label className="mb-1 block text-[10px] text-slate-400">Correct answer</label><select value={q.correctOptionId} onChange={e=>updateQuestion(i,{correctOptionId:e.target.value})} className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 text-xs text-white">{q.options.map(o=><option key={o.optionId} value={o.optionId}>{o.optionId.toUpperCase()}</option>)}</select></div><div><label className="mb-1 block text-[10px] text-slate-400">Time limit (seconds)</label><input type="number" min={5} max={3600} value={q.timeLimitSec} onChange={e=>updateQuestion(i,{timeLimitSec:Number(e.target.value)})} className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 text-xs text-white"/></div><div><label className="mb-1 block text-[10px] text-slate-400">Base points</label><input type="number" min={0} max={100000} value={q.basePoints} onChange={e=>updateQuestion(i,{basePoints:Number(e.target.value)})} className="w-full rounded-lg border border-white/10 bg-slate-950 px-3 py-2 text-xs text-white"/></div></div><label className="mb-1 mt-3 block text-[10px] text-slate-400">Explanation (optional)</label><textarea value={q.explanation} onChange={e=>updateQuestion(i,{explanation:e.target.value})} rows={2} maxLength={4000} className="w-full rounded-lg border border-white/10 bg-slate-950 p-2 text-xs text-white outline-none focus:border-cyan-300/40"/></article>)}</div>
- {errors.length>0&&<div role="alert" className="mt-4 rounded-xl border border-rose-400/20 bg-rose-400/10 p-3 text-xs text-rose-200"><b>Fix these validation issues:</b><ul className="mt-2 list-disc space-y-1 pl-5">{errors.slice(0,30).map((e,i)=><li key={i}>{e}</li>)}</ul></div>}{notice&&<p role="status" className="mt-4 rounded-xl border border-emerald-300/20 bg-emerald-300/10 p-3 text-xs text-emerald-100">{notice}</p>}
- <div className="mt-5 flex flex-wrap gap-2"><Button onClick={save} leftIcon={<Save className="h-4 w-4"/>}>Validate & save pack</Button><Button variant="secondary" onClick={exportPack} leftIcon={<Download className="h-4 w-4"/>}>Export JSON</Button>{activePack&&<Button variant="danger" onClick={()=>removePack(activePack.packId)} leftIcon={<Trash2 className="h-4 w-4"/>}>Delete pack</Button>}</div><p className="mt-4 flex items-center gap-2 text-[10px] text-slate-500"><FileJson className="h-3.5 w-3.5"/> NIMBUS JSON format · 1–500 questions · 2–8 options per question</p></section></div></div></AppShell>;
+export function QuestionPacksPage() {
+  const navigate = useNavigate();
+  const principal = getAdminPrincipal();
+
+  async function handleSignOut(): Promise<void> {
+    const api = new NimbusApiClient();
+    await api.adminLogout().catch(() => {});
+    clearAdminSession();
+    navigate('/admin/login', { replace: true });
+  }
+
+  return (
+    <AppShell>
+      <div className="mx-auto max-w-7xl">
+        <div className="mb-5 flex flex-wrap items-center justify-between gap-3">
+          <Link
+            to="/admin"
+            className="inline-flex items-center gap-2 text-xs font-medium text-slate-400 transition-colors hover:text-cyan-200"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" />
+            Back to Admin Console
+          </Link>
+
+          <div className="flex flex-wrap items-center gap-2.5">
+            {principal && (
+              <StatusBadge
+                label={`${principal.adminId} · ${principal.role}`}
+                tone="emerald"
+              />
+            )}
+            <Button
+              size="sm"
+              variant="ghost"
+              onClick={() => void handleSignOut()}
+              leftIcon={<LogOut className="h-3.5 w-3.5" />}
+            >
+              Sign Out
+            </Button>
+          </div>
+        </div>
+
+        <div className="mb-7">
+          <p className="flex items-center gap-1.5 text-xs font-semibold text-cyan-300">
+            <ShieldCheck className="h-3.5 w-3.5" />
+            Content Studio
+          </p>
+          <h1 className="mt-1.5 font-display text-3xl font-extrabold tracking-tight text-white sm:text-4xl">
+            Question Bank
+          </h1>
+          <p className="mt-2 max-w-2xl text-sm text-slate-400">
+            Author, search, preview, validate, and exchange JSON, CSV, and Excel question sets for
+            NIMBUS Live Quiz and Tug of War competitions.
+          </p>
+        </div>
+
+        <QuestionBankWorkspace />
+      </div>
+    </AppShell>
+  );
 }
+
+export default QuestionPacksPage;

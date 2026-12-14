@@ -18,7 +18,7 @@ export const MAX_BATCH_GET_KEYS = 100;
 export const MAX_CHUNK_INDEX = 999_999;
 
 const SAFE_ID_PATTERN = /^[a-zA-Z0-9_-]{4,64}$/;
-const STUDENT_ID_PATTERN = /^\d{7}$/;
+const STUDENT_ID_PATTERN = /^(\d{7}|[A-Za-z]\d{6})$/;
 
 const textEncoder = new TextEncoder();
 
