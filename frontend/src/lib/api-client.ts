@@ -209,6 +209,14 @@ export class NimbusApiClient {
     );
   }
 
+  removeWaitingRoomParticipant(matchId: string, participantId: string): Promise<{ readonly removed: boolean; readonly closedSockets: number }> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/participants/${encodeURIComponent(participantId)}/remove`, { method: 'POST' }, true);
+  }
+
+  restoreWaitingRoomParticipant(matchId: string, participantId: string): Promise<{ readonly restored: boolean }> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/participants/${encodeURIComponent(participantId)}/restore`, { method: 'POST' }, true);
+  }
+
   createHostSession<T = unknown>(matchId: string): Promise<T> {
     return this.request(
       `/api/matches/${encodeURIComponent(matchId)}/host-session`,
