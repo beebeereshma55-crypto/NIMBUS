@@ -809,6 +809,8 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
               removed: participant.removed,
               lastSeenAtMs: participant.disconnectedAtMs,
             })),
+            // Keep the established admin API field while exposing the clearer alias.
+            rejectedAttempts: data.rejectedAttempts,
             rejectedJoinAttempts: data.rejectedAttempts,
           });
         }
