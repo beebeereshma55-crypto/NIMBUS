@@ -1,6 +1,7 @@
 import type {
   GameMode,
   GameType,
+  ScoringProfile,
   TieBreakOutcome,
   TugOfWarOutcome,
   TugOfWarTeamSummary,
@@ -27,6 +28,232 @@ export const TUG_ROPE_MAX = 100;
 export const TUG_DEFAULT_DISCONNECT_GRACE_MS = 30_000;
 
 export type TugTeamId = 'A' | 'B';
+
+export type TugQuestionDistributionMode = 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+
+export interface TugUniqueSlotSummary {
+  readonly teamASlotCounts: readonly number[];
+  readonly teamBSlotCounts: readonly number[];
+  readonly remainderRotationOffset: number;
+  readonly balanced: boolean;
+  readonly exactDivisible: boolean;
+}
+
+export interface TugUniqueAllocationParticipant {
+  readonly participantId: string;
+  readonly teamId: TugTeamId;
+  readonly joinedAtMs?: number;
+}
+
+/**
+ * Computes balanced per-slot question counts across `slotCount` slots with deterministic
+ * remainder rotation: `floor(N/k)` base questions per slot, and `+1` to `N % k` slots
+ * starting at `rotationOffset % k`.
+ */
+export function computeRotatedSlotQuestionCounts(params: {
+  readonly questionCount: number;
+  readonly slotCount: number;
+  readonly remainderRotationOffset?: number;
+}): number[] {
+  const { questionCount, slotCount } = params;
+  const rawOffset = params.remainderRotationOffset ?? 0;
+  const offset = ((Math.trunc(rawOffset) % slotCount) + slotCount) % slotCount;
+  const base = Math.floor(questionCount / slotCount);
+  const remainder = questionCount % slotCount;
+  const counts = Array.from({ length: slotCount }, () => base);
+  for (let i = 0; i < remainder; i++) {
+    counts[(offset + i) % slotCount] += 1;
+  }
+  return counts;
+}
+
+/**
+ * Unique/Distributed allocation changes the official PDF rule (every player answers every question).
+ * It is therefore only valid in CUSTOM mode and requires at least 1 question per player slot on each team.
+ */
+export function validateUniqueAllocationQuestionCount(params: {
+  readonly questionCount: number;
+  readonly teamACount?: number;
+  readonly teamBCount?: number;
+  readonly playerCount?: number;
+}): void {
+  const hasTeams = params.teamACount !== undefined || params.teamBCount !== undefined;
+  if (hasTeams) {
+    const teamA = params.teamACount ?? 0;
+    const teamB = params.teamBCount ?? 0;
+    if (
+      !Number.isInteger(teamA) ||
+      !Number.isInteger(teamB) ||
+      teamA < TUG_MIN_TEAM_PLAYERS ||
+      teamA > TUG_MAX_TEAM_PLAYERS ||
+      teamB < TUG_MIN_TEAM_PLAYERS ||
+      teamB > TUG_MAX_TEAM_PLAYERS
+    ) {
+      throw new RuleValidationError(
+        'INVALID_TEAM_COMPOSITION',
+        `Unique allocation requires ${TUG_MIN_TEAM_PLAYERS}–${TUG_MAX_TEAM_PLAYERS} players on each team (got A=${teamA}, B=${teamB})`,
+        409,
+      );
+    }
+    const minRequired = Math.max(teamA, teamB);
+    if (!Number.isInteger(params.questionCount) || params.questionCount < minRequired) {
+      throw new RuleValidationError(
+        'INSUFFICIENT_QUESTIONS',
+        `Unique allocation requires at least ${minRequired} questions so every player on each team receives at least one question (pool=${params.questionCount}, maxTeam=${minRequired})`,
+        409,
+      );
+    }
+    return;
+  }
+
+  const playerCount = params.playerCount ?? 0;
+  if (!Number.isInteger(playerCount) || playerCount < 2 || playerCount > TUG_MAX_TOTAL_PLAYERS) {
+    throw new RuleValidationError('INVALID_PLAYER_COUNT', 'Unique allocation requires 2–10 joined players', 409);
+  }
+  if (!Number.isInteger(params.questionCount) || params.questionCount < playerCount) {
+    throw new RuleValidationError(
+      'INSUFFICIENT_QUESTIONS',
+      `Unique allocation requires at least one question per player (players=${playerCount}, questions=${params.questionCount})`,
+      409,
+    );
+  }
+}
+
+/**
+ * Deterministic, mirrored per-slot unique question allocation for Tug of War.
+ * Both Team A and Team B draw from the SAME selected question pool:
+ * - Pool is deterministically shuffled once for the match.
+ * - Each team independently partitions that full pool across its joined player slots.
+ * - When teams have equal sizes, Team A slot `i` and Team B slot `i` receive the exact same
+ *   mirrored question subset (and independently shuffled delivery order per player).
+ * - When `questionCount % teamSize !== 0`, extra remainder questions are balanced within +/-1
+ *   and rotated deterministically across slots using `remainderRotationOffset`.
+ */
+export function generateMirroredUniqueTugQuestionAllocations(params: {
+  readonly matchId: string;
+  readonly participants: readonly TugUniqueAllocationParticipant[];
+  readonly orderedQuestionIds: readonly string[];
+  readonly remainderRotationOffset?: number;
+}): {
+  readonly allocations: Record<string, string[]>;
+  readonly summary: TugUniqueSlotSummary;
+} {
+  if (new Set(params.participants.map((p) => p.participantId)).size !== params.participants.length) {
+    throw new RuleValidationError('DUPLICATE_PARTICIPANT_ID', 'Participant IDs must be unique for question allocation', 409);
+  }
+  if (new Set(params.orderedQuestionIds).size !== params.orderedQuestionIds.length) {
+    throw new RuleValidationError('DUPLICATE_QUESTION_ID', 'Question IDs must be unique for question allocation', 400);
+  }
+
+  const sortTeam = (teamId: TugTeamId) =>
+    params.participants
+      .filter((p) => p.teamId === teamId)
+      .sort((a, b) => {
+        const tDiff = (a.joinedAtMs ?? 0) - (b.joinedAtMs ?? 0);
+        return tDiff !== 0 ? tDiff : a.participantId.localeCompare(b.participantId);
+      });
+
+  const teamA = sortTeam('A');
+  const teamB = sortTeam('B');
+  validateUniqueAllocationQuestionCount({
+    questionCount: params.orderedQuestionIds.length,
+    teamACount: teamA.length,
+    teamBCount: teamB.length,
+  });
+
+  const pool = [...params.orderedQuestionIds];
+  const nextRand = createMulberry32(fnv1a32(`${params.matchId}#unique-pool`));
+  for (let i = pool.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [pool[i], pool[j]] = [pool[j], pool[i]];
+  }
+
+  const rawOffset = params.remainderRotationOffset ?? 0;
+  const allocations: Record<string, string[]> = {};
+
+  const assignTeam = (members: readonly TugUniqueAllocationParticipant[]): number[] => {
+    const counts = computeRotatedSlotQuestionCounts({
+      questionCount: pool.length,
+      slotCount: members.length,
+      remainderRotationOffset: rawOffset,
+    });
+    let cursor = 0;
+    members.forEach((member, slotIdx) => {
+      const count = counts[slotIdx];
+      const subset = pool.slice(cursor, cursor + count);
+      cursor += count;
+      allocations[member.participantId] = generateTugParticipantQuestionOrder({
+        matchId: params.matchId,
+        participantId: member.participantId,
+        orderedQuestionIds: subset,
+      });
+    });
+    return counts;
+  };
+
+  const teamASlotCounts = assignTeam(teamA);
+  const teamBSlotCounts = assignTeam(teamB);
+  const exactDivisible =
+    pool.length % teamA.length === 0 && pool.length % teamB.length === 0;
+
+  return {
+    allocations,
+    summary: {
+      teamASlotCounts,
+      teamBSlotCounts,
+      remainderRotationOffset: Math.max(0, Math.trunc(rawOffset)),
+      balanced: teamA.length === teamB.length,
+      exactDivisible,
+    },
+  };
+}
+
+/**
+ * Legacy helper preserving single-array signature while distributing balanced subsets
+ * with deterministic remainder rotation across sorted participant slots.
+ */
+export function generateUniqueTugQuestionAllocations(params: {
+  readonly matchId: string;
+  readonly participantIds: readonly string[];
+  readonly orderedQuestionIds: readonly string[];
+  readonly remainderRotationOffset?: number;
+}): Record<string, string[]> {
+  validateUniqueAllocationQuestionCount({
+    questionCount: params.orderedQuestionIds.length,
+    playerCount: params.participantIds.length,
+  });
+  if (new Set(params.participantIds).size !== params.participantIds.length) {
+    throw new RuleValidationError('DUPLICATE_PARTICIPANT_ID', 'Participant IDs must be unique for question allocation', 409);
+  }
+  if (new Set(params.orderedQuestionIds).size !== params.orderedQuestionIds.length) {
+    throw new RuleValidationError('DUPLICATE_QUESTION_ID', 'Question IDs must be unique for question allocation', 400);
+  }
+  const participants = [...params.participantIds].sort();
+  const questions = [...params.orderedQuestionIds];
+  const nextRand = createMulberry32(fnv1a32(`${params.matchId}#unique-allocation`));
+  for (let i = questions.length - 1; i > 0; i--) {
+    const j = Math.floor(nextRand() * (i + 1));
+    [questions[i], questions[j]] = [questions[j], questions[i]];
+  }
+  const counts = computeRotatedSlotQuestionCounts({
+    questionCount: questions.length,
+    slotCount: participants.length,
+    remainderRotationOffset: params.remainderRotationOffset,
+  });
+  const result: Record<string, string[]> = {};
+  let cursor = 0;
+  participants.forEach((participantId, index) => {
+    const count = counts[index];
+    const assigned = questions.slice(cursor, cursor + count);
+    cursor += count;
+    result[participantId] = generateTugParticipantQuestionOrder({
+      matchId: params.matchId,
+      participantId,
+      orderedQuestionIds: assigned,
+    });
+  });
+  return result;
+}
 
 export interface ResolvedTugMatchRules {
   readonly gameType: 'TUG_OF_WAR';
@@ -237,10 +464,31 @@ export function generateTugParticipantQuestionOrder(params: {
 }
 
 /**
- * Server-authoritative Tug of War answer scoring and duration calculation.
- * - Correct answer earns exact `basePoints * 1000` milli-points.
- * - Incorrect or unanswered earns `0` points.
- * - Answer duration is bounded non-negative server milliseconds (`[0, timeLimitSec * 1000]`).
+ * Server-side cryptographically random Fisher-Yates shuffle for jumbled match question order.
+ * Output is persisted immediately in GameRoom SQLite so reconnects and reviews stay exact.
+ */
+export function shuffleQuestionOrderCrypto<T>(items: readonly T[]): T[] {
+  const result = [...items];
+  if (result.length <= 1) {
+    return result;
+  }
+  const randomValues = new Uint32Array(result.length);
+  crypto.getRandomValues(randomValues);
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = randomValues[i] % (i + 1);
+    const tmp = result[i];
+    result[i] = result[j];
+    result[j] = tmp;
+  }
+  return result;
+}
+
+/**
+ * Server-authoritative Tug of War scoring.
+ * The Buildathon PDF specifies 500 + remaining seconds for Live Quiz only.
+ * Tug of War earns the question's configured base points for a correct answer;
+ * wrong answers earn zero in the Official PDF profile. Custom profiles remain selectable.
+ * Answer duration is bounded non-negative server milliseconds.
  */
 export function scoreTugOfWarAnswer(params: {
   readonly isCorrect: boolean;
@@ -249,12 +497,34 @@ export function scoreTugOfWarAnswer(params: {
   readonly acceptedAtMs: number;
   readonly timeLimitSec: number;
   readonly deadlineAtMs: number;
+  readonly scoringProfile?: ScoringProfile;
+  readonly negativeMarkingMilli?: number;
 }): TugScoredAnswer {
   const maxPerQuestionMs = Math.round(params.timeLimitSec * 1000);
   const clampedNowMs = Math.min(params.acceptedAtMs, params.deadlineAtMs);
   const rawElapsedMs = clampedNowMs - params.questionStartedAtMs;
   const answerDurationMs = Math.max(0, Math.min(maxPerQuestionMs, rawElapsedMs));
-  const scoreDeltaMilli = params.isCorrect ? params.basePoints * 1000 : 0;
+  const remainingMs = Math.max(0, maxPerQuestionMs - answerDurationMs);
+  const remainingWholeSeconds = Math.max(
+    0,
+    Math.min(params.timeLimitSec, Math.floor(remainingMs / 1000)),
+  );
+  const profile: ScoringProfile = params.scoringProfile ?? 'ACCURACY_ONLY';
+
+  let scoreDeltaMilli = 0;
+  if (params.isCorrect) {
+    if (profile === 'OFFICIAL_PDF') {
+      // Official Tug of War rule: correct answers earn configured question points.
+      // The 500 + remaining-seconds formula belongs to Official Live Quiz only.
+      scoreDeltaMilli = params.basePoints * 1000;
+    } else if (profile === 'ACCURACY_PLUS_SPEED') {
+      scoreDeltaMilli = (params.basePoints + remainingWholeSeconds) * 1000;
+    } else {
+      scoreDeltaMilli = params.basePoints * 1000;
+    }
+  } else if (profile === 'ACCURACY_NEGATIVE') {
+    scoreDeltaMilli = -Math.max(0, params.negativeMarkingMilli ?? 0);
+  }
 
   return {
     isCorrect: params.isCorrect,

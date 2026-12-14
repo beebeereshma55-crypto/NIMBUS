@@ -92,7 +92,8 @@ export function projectParticipantHistoryForCaller(params: {
   const published = summary.resultsPublished;
   const canRevealAnswers =
     policy === 'IMMEDIATE' ||
-    ((policy === 'AFTER_MATCH_END' || policy === 'AFTER_ADMIN_PUBLISH') && published);
+    ((policy === 'AFTER_MATCH_END' || policy === 'AFTER_ADMIN_PUBLISH' || policy === 'WINNERS_ONLY') &&
+      published);
   const canRevealScore = (policy === 'SCORE_ONLY' && published) || canRevealAnswers;
 
   const safeQuestions = questions.map((q) => {

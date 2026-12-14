@@ -1,4 +1,10 @@
-import type { GameMode, GameType, ResultRevealPolicy } from '../archive/types';
+import type {
+  GameMode,
+  GameType,
+  QuestionType,
+  ResultRevealPolicy,
+  ScoringProfile,
+} from '../archive/types';
 
 export type MatchStatus =
   | 'CREATED'
@@ -30,12 +36,23 @@ export const ACTIVE_MATCH_STATUSES: ReadonlySet<MatchStatus> = new Set([
 export interface MatchQuestionInput {
   readonly questionId: string;
   readonly orderIndex: number;
+  readonly questionType?: QuestionType;
+  readonly topic?: string;
   readonly prompt: string;
   readonly options: readonly { readonly optionId: string; readonly label: string }[];
   readonly correctOptionId: string;
+  readonly acceptedAnswers?: readonly string[];
   readonly explanation: string;
   readonly timeLimitSec: number;
   readonly basePoints: number;
+}
+
+export interface RosterEntryInput {
+  readonly studentId: string;
+  readonly fullName: string;
+  readonly rollNumber?: string;
+  readonly branch?: string;
+  readonly section?: string;
 }
 
 export interface CreateMatchPayload {
@@ -57,7 +74,13 @@ export interface CreateMatchPayload {
     readonly httpRateLimitWindowMs?: number;
     readonly officialTimeLimitSec?: 60 | 120;
     readonly maxParticipants?: number;
+    readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+    readonly jumbleQuestions?: boolean;
+    readonly requireRosterVerification?: boolean;
+    readonly usePermanentStudentRegistry?: boolean;
+    readonly authorizedRoster?: readonly RosterEntryInput[];
     readonly customConfig?: {
+      readonly scoringProfile?: ScoringProfile;
       readonly negativeMarkingMilli?: number;
       readonly allowAnswerChange?: boolean;
       readonly allowCustomNavigation?: boolean;
@@ -89,9 +112,34 @@ export interface PublicParticipantView {
   readonly connected: boolean;
 }
 
+export interface AdminParticipantView extends PublicParticipantView {
+  readonly studentId: string;
+  readonly rollNumber: string | null;
+  readonly branch: string | null;
+  readonly section: string | null;
+  readonly ready: boolean;
+  readonly visibilityChangeCount: number;
+  readonly joinedAtMs: number;
+  readonly disconnectedAtMs: number | null;
+  readonly revoked: boolean;
+  readonly removed: boolean;
+}
+
+export interface RejectedJoinAttemptView {
+  readonly attemptId: number;
+  readonly studentId: string;
+  readonly displayName: string;
+  readonly teamId: string | null;
+  readonly reasonCode: string;
+  readonly message: string;
+  readonly attemptedAtMs: number;
+}
+
 export interface PublicQuestionView {
   readonly questionIndex: number;
   readonly questionId: string;
+  readonly questionType?: QuestionType;
+  readonly topic?: string;
   readonly prompt: string;
   options: { optionId: string; label: string }[];
   readonly timeLimitSec: number;
@@ -121,9 +169,24 @@ export interface EngineSnapshotView {
   readonly eventSeq: number;
   readonly currentQuestionIndex: number;
   readonly questionCount: number;
+  readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+  readonly jumbleQuestions?: boolean;
+  readonly timerMode?: 'PER_QUESTION' | 'WHOLE_QUIZ';
+  readonly scoringProfile?: ScoringProfile;
+  readonly maxParticipants?: number;
+  readonly uniqueAllocationSummary?: {
+    readonly teamASlotCounts: readonly number[];
+    readonly teamBSlotCounts: readonly number[];
+    readonly remainderRotationOffset: number;
+    readonly balanced: boolean;
+    readonly exactDivisible: boolean;
+  };
+  readonly rosterVerificationRequired?: boolean;
+  readonly usePermanentStudentRegistry?: boolean;
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;
+  readonly allowAnswerChange?: boolean;
   readonly tugState?: TugLiveStateView;
   readonly activeRound: {
     readonly questionIndex: number;

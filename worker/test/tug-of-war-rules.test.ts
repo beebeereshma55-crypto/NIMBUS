@@ -5,8 +5,11 @@ import {
   computeTugOfWarOutcome,
   computeTugRopePosition,
   generateTugParticipantQuestionOrder,
+  generateUniqueTugQuestionAllocations,
+  validateUniqueAllocationQuestionCount,
   resolveTugOfWarMatchRules,
   scoreTugOfWarAnswer,
+  shuffleQuestionOrderCrypto,
   TUG_ROPE_CENTER,
   TUG_ROPE_MAX,
   TUG_ROPE_MIN,
@@ -128,6 +131,90 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
       submittedQuestionId: wrongQ,
     });
     expect(rejected.ok).toBe(false);
+  });
+
+  test('validates mirrored unique allocation capacity and rotates remainder deterministically across matches', async () => {
+    const {
+      computeRotatedSlotQuestionCounts,
+      generateMirroredUniqueTugQuestionAllocations,
+    } = await import('../src/engine/tug-of-war-rules');
+
+    expect(() =>
+      validateUniqueAllocationQuestionCount({ questionCount: 10, teamACount: 3, teamBCount: 3 }),
+    ).not.toThrow();
+    expect(() =>
+      validateUniqueAllocationQuestionCount({ questionCount: 2, teamACount: 3, teamBCount: 2 }),
+    ).toThrow(/at least 3 questions/);
+    expect(() => validateUniqueAllocationQuestionCount({ questionCount: 10, playerCount: 1 })).toThrow(
+      /2–10 joined players/,
+    );
+
+    expect(computeRotatedSlotQuestionCounts({ questionCount: 10, slotCount: 3, remainderRotationOffset: 0 })).toEqual([4, 3, 3]);
+    expect(computeRotatedSlotQuestionCounts({ questionCount: 10, slotCount: 3, remainderRotationOffset: 1 })).toEqual([3, 4, 3]);
+    expect(computeRotatedSlotQuestionCounts({ questionCount: 10, slotCount: 3, remainderRotationOffset: 2 })).toEqual([3, 3, 4]);
+
+    const questionIds = Array.from({ length: 10 }, (_, i) => `q_${i + 1}`);
+    const participants = [
+      { participantId: 'p_a1', teamId: 'A' as const, joinedAtMs: 1 },
+      { participantId: 'p_a2', teamId: 'A' as const, joinedAtMs: 2 },
+      { participantId: 'p_a3', teamId: 'A' as const, joinedAtMs: 3 },
+      { participantId: 'p_b1', teamId: 'B' as const, joinedAtMs: 4 },
+      { participantId: 'p_b2', teamId: 'B' as const, joinedAtMs: 5 },
+      { participantId: 'p_b3', teamId: 'B' as const, joinedAtMs: 6 },
+    ];
+    const m0 = generateMirroredUniqueTugQuestionAllocations({
+      matchId: 'm_mirror_01',
+      participants,
+      orderedQuestionIds: questionIds,
+      remainderRotationOffset: 0,
+    });
+    expect(m0.summary.teamASlotCounts).toEqual([4, 3, 3]);
+    expect(m0.summary.teamBSlotCounts).toEqual([4, 3, 3]);
+    expect(m0.summary.balanced).toBe(true);
+    expect(m0.summary.exactDivisible).toBe(false);
+
+    // Mirrored slots on Team A and Team B get the exact same question subset (independently shuffled)
+    expect([...m0.allocations.p_a1].sort()).toEqual([...m0.allocations.p_b1].sort());
+    expect([...m0.allocations.p_a2].sort()).toEqual([...m0.allocations.p_b2].sort());
+    expect([...m0.allocations.p_a3].sort()).toEqual([...m0.allocations.p_b3].sort());
+
+    // Team A covers entire pool with zero duplicates; Team B covers entire pool with zero duplicates
+    const teamAAll = [...m0.allocations.p_a1, ...m0.allocations.p_a2, ...m0.allocations.p_a3];
+    const teamBAll = [...m0.allocations.p_b1, ...m0.allocations.p_b2, ...m0.allocations.p_b3];
+    expect(new Set(teamAAll).size).toBe(10);
+    expect(new Set(teamBAll).size).toBe(10);
+  });
+
+  test('allocates legacy single-array partition deterministically with balanced remainder rotation', () => {
+    const participantIds = ['p_a', 'p_b', 'p_c', 'p_d'];
+    const questionIds = Array.from({ length: 20 }, (_, i) => `q_${i + 1}`);
+    const first = generateUniqueTugQuestionAllocations({ matchId: 'm_unique_001', participantIds, orderedQuestionIds: questionIds });
+    const repeat = generateUniqueTugQuestionAllocations({ matchId: 'm_unique_001', participantIds, orderedQuestionIds: questionIds });
+    expect(repeat).toEqual(first);
+    expect(Object.values(first).every((items) => items.length === 5)).toBe(true);
+    const flattened = Object.values(first).flat();
+    expect(flattened).toHaveLength(questionIds.length);
+    expect(new Set(flattened).size).toBe(questionIds.length);
+    expect([...flattened].sort()).toEqual([...questionIds].sort());
+
+    // Uneven count distributes within +-1 and rotates remainder across offsets
+    const uneven0 = generateUniqueTugQuestionAllocations({
+      matchId: 'm_unique_002',
+      participantIds: ['p_a', 'p_b', 'p_c'],
+      orderedQuestionIds: questionIds.slice(0, 10),
+      remainderRotationOffset: 0,
+    });
+    const uneven1 = generateUniqueTugQuestionAllocations({
+      matchId: 'm_unique_002',
+      participantIds: ['p_a', 'p_b', 'p_c'],
+      orderedQuestionIds: questionIds.slice(0, 10),
+      remainderRotationOffset: 1,
+    });
+    expect([uneven0.p_a.length, uneven0.p_b.length, uneven0.p_c.length]).toEqual([4, 3, 3]);
+    expect([uneven1.p_a.length, uneven1.p_b.length, uneven1.p_c.length]).toEqual([3, 4, 3]);
+    expect(() => generateUniqueTugQuestionAllocations({
+      matchId: 'm_unique_003', participantIds: ['p_a', 'p_a'], orderedQuestionIds: questionIds,
+    })).toThrow(/Participant IDs must be unique/);
   });
 
   test('scores correct answers, scores wrong answers zero, bounds duration cleanly', () => {
@@ -298,4 +385,73 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
     expect(progress.leaderTeamId).toBe('A');
     expect(progress.ropePosition).toBe(33);
   });
+
+  test('supports all 4 scoring profiles for Tug of War and drives rope position accordingly', () => {
+    const qStart = 1_797_000_000_000;
+    const deadline = qStart + 60_000;
+
+    // 1. ACCURACY_ONLY: basePoints only, no speed bonus, wrong = 0
+    const accCorrect = scoreTugOfWarAnswer({
+      isCorrect: true,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 10_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'ACCURACY_ONLY',
+    });
+    expect(accCorrect.scoreDeltaMilli).toBe(100_000);
+
+    // 2. ACCURACY_PLUS_SPEED: basePoints + floor(remainingSec) = 100 + 50 = 150
+    const speedCorrect = scoreTugOfWarAnswer({
+      isCorrect: true,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 10_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'ACCURACY_PLUS_SPEED',
+    });
+    expect(speedCorrect.scoreDeltaMilli).toBe(150_000);
+
+    // 3. OFFICIAL_PDF Tug rule: configured base points only (Live Quiz speed formula is separate).
+    const officialCorrect = scoreTugOfWarAnswer({
+      isCorrect: true,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 10_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'OFFICIAL_PDF',
+    });
+    expect(officialCorrect.scoreDeltaMilli).toBe(100_000);
+
+    // 4. ACCURACY_NEGATIVE: correct = basePoints, wrong = -negativeMarkingMilli (shifts rope toward opponent!)
+    const negWrong = scoreTugOfWarAnswer({
+      isCorrect: false,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 5_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'ACCURACY_NEGATIVE',
+      negativeMarkingMilli: 25_000,
+    });
+    expect(negWrong.scoreDeltaMilli).toBe(-25_000);
+
+    // Verify negative Team A score moves rope toward Team B (< 0)
+    const ropeAfterNeg = computeTugRopePosition({
+      teamAScoreMilli: -25_000,
+      teamBScoreMilli: 0,
+      maxTeamPossibleScoreMilli: 100_000,
+    });
+    expect(ropeAfterNeg).toBeLessThan(0);
+
+    // CSPRNG server-side question jumbling preserves exact set without duplicates/omissions
+    const input = ['q1', 'q2', 'q3', 'q4', 'q5', 'q6'];
+    const shuffled = shuffleQuestionOrderCrypto(input);
+    expect(shuffled).toHaveLength(input.length);
+    expect([...shuffled].sort()).toEqual([...input].sort());
+  });
 });
+

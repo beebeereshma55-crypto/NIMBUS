@@ -7,22 +7,9 @@ import {
   SELF,
 } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { signAdminToken } from '../src/auth/admin-auth';
 import type { GameRoom } from '../src/durable-objects/game-room';
 import { MAX_WS_MESSAGE_BYTES, WS_PROTOCOL_VERSION } from '../src/protocol/ws-protocol';
-
-async function adminHeaders(adminId = 'admin_01'): Promise<HeadersInit> {
-  const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
-  const token = await signAdminToken({
-    adminId,
-    secret,
-    expiresAtMs: Date.now() + 120_000,
-  });
-  return {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
+import { adminHeaders } from './test-admin-auth';
 
 async function createTestMatch(
   requestId: string,

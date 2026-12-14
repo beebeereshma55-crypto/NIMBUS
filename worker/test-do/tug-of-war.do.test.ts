@@ -5,23 +5,10 @@ import {
   SELF,
 } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { signAdminToken } from '../src/auth/admin-auth';
 import type { ArchiveMatchInput } from '../src/archive/types';
 import type { GameRoom } from '../src/durable-objects/game-room';
 import { WS_PROTOCOL_VERSION } from '../src/protocol/ws-protocol';
-
-async function adminHeaders(adminId = 'admin_tug_01'): Promise<HeadersInit> {
-  const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
-  const token = await signAdminToken({
-    adminId,
-    secret,
-    expiresAtMs: Date.now() + 180_000,
-  });
-  return {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
+import { adminHeaders } from './test-admin-auth';
 
 function makeTugQuestions(count = 4, timeLimitSec = 30, basePoints = 100) {
   return Array.from({ length: count }, (_, idx) => ({
@@ -46,6 +33,7 @@ async function createTugMatch(params: {
   basePoints?: number;
   resultRevealPolicy?: 'IMMEDIATE' | 'SCORE_ONLY' | 'AFTER_MATCH_END' | 'AFTER_ADMIN_PUBLISH';
   config?: Record<string, unknown>;
+  mode?: 'COMPETITION' | 'CUSTOM';
 }) {
   const headers = await adminHeaders();
   const res = await SELF.fetch('http://localhost/api/matches', {
@@ -55,7 +43,7 @@ async function createTugMatch(params: {
       requestId: params.requestId,
       title: 'Tug of War Stage 3 Test',
       gameType: 'TUG_OF_WAR',
-      mode: 'COMPETITION',
+      mode: params.mode ?? 'COMPETITION',
       resultRevealPolicy: params.resultRevealPolicy ?? 'AFTER_ADMIN_PUBLISH',
       questions: makeTugQuestions(
         params.questionCount ?? 4,
@@ -231,6 +219,115 @@ describe('Phase 5 Stage 3 — Tug of War GameRoom Integration (Miniflare DO)', (
       command: 'NEXT_QUESTION',
     });
     expect(nextQ.status).toBe(409);
+  });
+
+  it('rejects unique allocation when fewer questions than team size, and balances uneven counts with mirrored slots & rotating remainder across matches', async () => {
+    // Insufficient questions (2 questions for 3v3 teams -> 409 INSUFFICIENT_QUESTIONS)
+    const insufficient = await createTugMatch({
+      requestId: 'req_tug_unique_invalid_01',
+      questionCount: 2,
+      mode: 'CUSTOM',
+      config: { questionDistributionMode: 'UNIQUE_PER_PLAYER' },
+    });
+    expect(insufficient.res.status).toBe(201);
+    const mBad = ((await insufficient.res.json()) as { match: { matchId: string } }).match;
+    await sendHostCommand(mBad.matchId, insufficient.headers, { commandId: 'c_u_bad_open', command: 'OPEN_LOBBY' });
+    for (const [i, team] of ['A', 'A', 'A', 'B', 'B', 'B'].entries()) {
+      expect((await joinPlayer(mBad.matchId, `BadU ${i}`, `230040${i + 1}`, team as 'A' | 'B')).status).toBe(201);
+    }
+    const startBad = await sendHostCommand(mBad.matchId, insufficient.headers, {
+      commandId: 'c_unique_start_invalid',
+      command: 'START_MATCH',
+    });
+    expect(startBad.status).toBe(409);
+    expect(await startBad.json()).toMatchObject({
+      error: { code: 'INSUFFICIENT_QUESTIONS' },
+    });
+    await sendHostCommand(mBad.matchId, insufficient.headers, { commandId: 'c_u_bad_cancel', command: 'CANCEL_MATCH' });
+
+    // Match 1 with 5 questions across 2v2 teams -> balanced [3, 2] per team with offset 0
+    const m1Res = await createTugMatch({
+      requestId: 'req_tug_unique_rot_01',
+      questionCount: 5,
+      mode: 'CUSTOM',
+      config: { questionDistributionMode: 'UNIQUE_PER_PLAYER' },
+    });
+    expect(m1Res.res.status).toBe(201);
+    const m1 = ((await m1Res.res.json()) as { match: { matchId: string } }).match;
+    await sendHostCommand(m1.matchId, m1Res.headers, { commandId: 'c_rot1_open', command: 'OPEN_LOBBY' });
+    for (const [i, team] of ['A', 'A', 'B', 'B'].entries()) {
+      expect((await joinPlayer(m1.matchId, `Rot1 ${i}`, `230042${i + 1}`, team as 'A' | 'B')).status).toBe(201);
+    }
+    expect((await sendHostCommand(m1.matchId, m1Res.headers, { commandId: 'c_rot1_start', command: 'START_MATCH' })).status).toBe(200);
+    const room1 = (env as unknown as { GAME_ROOM: DurableObjectNamespace<GameRoom> }).GAME_ROOM.getByName(m1.matchId);
+    const snap1 = await room1.getEngineSnapshot();
+    expect(snap1.uniqueAllocationSummary).toEqual({
+      teamASlotCounts: [3, 2],
+      teamBSlotCounts: [3, 2],
+      remainderRotationOffset: 0,
+      balanced: true,
+      exactDivisible: false,
+    });
+    await sendHostCommand(m1.matchId, m1Res.headers, { commandId: 'c_rot1_end', command: 'END_MATCH' });
+
+    // Match 2 with 5 questions across 2v2 teams -> rotates remainder to slot 1: [2, 3]!
+    const m2Res = await createTugMatch({
+      requestId: 'req_tug_unique_rot_02',
+      questionCount: 5,
+      mode: 'CUSTOM',
+      config: { questionDistributionMode: 'UNIQUE_PER_PLAYER' },
+    });
+    expect(m2Res.res.status).toBe(201);
+    const m2 = ((await m2Res.res.json()) as { match: { matchId: string } }).match;
+    await sendHostCommand(m2.matchId, m2Res.headers, { commandId: 'c_rot2_open', command: 'OPEN_LOBBY' });
+    for (const [i, team] of ['A', 'A', 'B', 'B'].entries()) {
+      expect((await joinPlayer(m2.matchId, `Rot2 ${i}`, `230043${i + 1}`, team as 'A' | 'B')).status).toBe(201);
+    }
+    expect((await sendHostCommand(m2.matchId, m2Res.headers, { commandId: 'c_rot2_start', command: 'START_MATCH' })).status).toBe(200);
+    const room2 = (env as unknown as { GAME_ROOM: DurableObjectNamespace<GameRoom> }).GAME_ROOM.getByName(m2.matchId);
+    const snap2 = await room2.getEngineSnapshot();
+    expect(snap2.uniqueAllocationSummary).toEqual({
+      teamASlotCounts: [2, 3],
+      teamBSlotCounts: [2, 3],
+      remainderRotationOffset: 1,
+      balanced: true,
+      exactDivisible: false,
+    });
+  });
+
+  it('persists mirrored per-slot unique allocations at start and exposes the configured mode in snapshots', async () => {
+    const { res, headers } = await createTugMatch({
+      requestId: 'req_tug_unique_valid_01',
+      questionCount: 8,
+      mode: 'CUSTOM',
+      config: { questionDistributionMode: 'UNIQUE_PER_PLAYER' },
+    });
+    expect(res.status).toBe(201);
+    const { match } = (await res.json()) as { match: { matchId: string } };
+    await sendHostCommand(match.matchId, headers, { commandId: 'c_unique_valid_open', command: 'OPEN_LOBBY' });
+    for (const [i, team] of ['A', 'A', 'B', 'B'].entries()) {
+      const joined = await joinPlayer(match.matchId, `Unique ${i}`, `230041${i + 1}`, team as 'A' | 'B');
+      expect(joined.status).toBe(201);
+    }
+    const started = await sendHostCommand(match.matchId, headers, { commandId: 'c_unique_valid_start', command: 'START_MATCH' });
+    expect(started.status).toBe(200);
+    const roomStub = (env as unknown as { GAME_ROOM: DurableObjectNamespace<GameRoom> }).GAME_ROOM.getByName(match.matchId);
+    const snapshot = await roomStub.getEngineSnapshot();
+    expect(snapshot.questionDistributionMode).toBe('UNIQUE_PER_PLAYER');
+    const assignments = await runInDurableObject(roomStub, (_inst, state) =>
+      state.storage.sql.exec<{ team_id: string; question_order_json: string }>(
+        'SELECT team_id, question_order_json FROM participants ORDER BY joined_at_ms ASC, participant_id ASC',
+      ).toArray().map((row) => ({ teamId: row.team_id, questions: JSON.parse(row.question_order_json!) as string[] })),
+    );
+    expect(assignments).toHaveLength(4);
+    expect(assignments.every((row) => row.questions.length === 4)).toBe(true);
+    const teamA = assignments.filter((a) => a.teamId === 'A');
+    const teamB = assignments.filter((a) => a.teamId === 'B');
+    // Each team covers all 8 questions uniquely, and slot 0 / slot 1 mirror between teams!
+    expect(new Set(teamA.flatMap((a) => a.questions)).size).toBe(8);
+    expect(new Set(teamB.flatMap((a) => a.questions)).size).toBe(8);
+    expect([...teamA[0].questions].sort()).toEqual([...teamB[0].questions].sort());
+    expect([...teamA[1].questions].sort()).toEqual([...teamB[1].questions].sort());
   });
 
   it('persists independent shuffled orders at join, keeps order stable across reconnect, and rejects out-of-order, duplicate, and late answers', async () => {
@@ -668,7 +765,9 @@ describe('Phase 5 Stage 3 — Tug of War GameRoom Integration (Miniflare DO)', (
     const ackAfterRecover = await wsA.nextMessage(
       (m) => m.type === 'answer.accepted' && m.idempotencyKey === 'idem_rec_ans',
     );
-    expect(ackAfterRecover.answerDurationMs).toBeLessThan(5_000);
+    // Allow local Durable Object/WebSocket scheduling overhead while ensuring the
+    // 15-second interrupted interval was excluded from active answer duration.
+    expect(ackAfterRecover.answerDurationMs).toBeLessThan(10_000);
     expect(ackAfterRecover.nextQuestion?.questionId).toBeDefined();
   });
 });

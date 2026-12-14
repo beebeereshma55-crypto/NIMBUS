@@ -1,21 +1,8 @@
 import { env, reset, runInDurableObject, SELF } from 'cloudflare:test';
 import { beforeEach, describe, expect, it } from 'vitest';
-import { signAdminToken } from '../src/auth/admin-auth';
 import type { GameCoordinator } from '../src/durable-objects/game-coordinator';
 import type { GameRoom } from '../src/durable-objects/game-room';
-
-async function adminHeaders(adminId = 'admin_01'): Promise<HeadersInit> {
-  const secret = (env as unknown as { ADMIN_AUTH_SECRET: string }).ADMIN_AUTH_SECRET;
-  const token = await signAdminToken({
-    adminId,
-    secret,
-    expiresAtMs: Date.now() + 60_000,
-  });
-  return {
-    Authorization: `Bearer ${token}`,
-    'Content-Type': 'application/json',
-  };
-}
+import { adminHeaders } from './test-admin-auth';
 
 function makeMatchBody(requestId: string, title = 'Phase 3 Coordinator Test') {
   return {
@@ -225,5 +212,59 @@ describe('GameCoordinator Durable Object (Miniflare SQLite)', () => {
     expect(active.status).toBe(200);
     const activeJson = (await active.json()) as { activeMatch: unknown };
     expect(activeJson.activeMatch).toBeNull();
+  });
+
+  it('enforces strict ALLOWED_ORIGINS CORS on OPTIONS preflight and HTTP responses', async () => {
+    const okPreflight = await SELF.fetch('http://localhost/api/matches', {
+      method: 'OPTIONS',
+      headers: { Origin: 'http://localhost:3000' },
+    });
+    expect(okPreflight.status).toBe(204);
+    expect(okPreflight.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:3000');
+    expect(okPreflight.headers.get('Vary')).toContain('Origin');
+
+    const badPreflight = await SELF.fetch('http://localhost/api/matches', {
+      method: 'OPTIONS',
+      headers: { Origin: 'https://evil.example' },
+    });
+    expect(badPreflight.status).toBe(403);
+    expect(badPreflight.headers.get('Access-Control-Allow-Origin')).toBeNull();
+
+    const healthOk = await SELF.fetch('http://localhost/health', {
+      headers: { Origin: 'http://localhost:3000' },
+    });
+    expect(healthOk.status).toBe(200);
+    expect(healthOk.headers.get('Access-Control-Allow-Origin')).toBe('http://localhost:3000');
+
+    const healthBad = await SELF.fetch('http://localhost/health', {
+      headers: { Origin: 'https://evil.example' },
+    });
+    expect(healthBad.status).toBe(200);
+    expect(healthBad.headers.get('Access-Control-Allow-Origin')).toBeNull();
+  });
+
+  it('exposes allowAnswerChange on GET /api/matches/:matchId/public-status for Custom Mode Live Quiz', async () => {
+    const headers = await adminHeaders();
+    const customBody = {
+      ...makeMatchBody('req_custom_allow_change', 'Custom Answer Change'),
+      mode: 'CUSTOM',
+      config: {
+        customConfig: {
+          allowAnswerChange: true,
+        },
+      },
+    };
+    const created = await SELF.fetch('http://localhost/api/matches', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(customBody),
+    });
+    expect(created.status).toBe(201);
+    const { match } = (await created.json()) as { match: { matchId: string } };
+
+    const statusRes = await SELF.fetch(`http://localhost/api/matches/${match.matchId}/public-status`);
+    expect(statusRes.status).toBe(200);
+    const statusJson = (await statusRes.json()) as { allowAnswerChange?: boolean };
+    expect(statusJson.allowAnswerChange).toBe(true);
   });
 });
