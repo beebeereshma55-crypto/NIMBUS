@@ -617,9 +617,32 @@ export function MatchCreationWizard({
                         ? profile.tugOfWarSummary
                         : profile.liveQuizSummary}
                     </p>
+                    <p className="mt-2 rounded-lg bg-slate-950/70 px-2.5 py-2 text-[11px] leading-relaxed text-cyan-100/90">
+                      {profile.id === 'OFFICIAL_PDF'
+                        ? gameType === 'LIVE_QUIZ'
+                          ? 'Example (60s question): correct at 6s = 554 pts; correct at 54s = 506 pts. Wrong / timeout = 0.'
+                          : 'Example: if this question is worth 10 points, every correct answer adds 10 to the team; wrong / timeout = 0.'
+                        : profile.id === 'ACCURACY_ONLY'
+                          ? 'Example: a 10-point question gives +10 for correct, 0 for wrong or timeout. Speed does not change points.'
+                          : profile.id === 'ACCURACY_PLUS_SPEED'
+                            ? 'Example: 10 base points + 6 seconds remaining = 16 points. Faster correct answers earn more; wrong / timeout = 0.'
+                            : 'Example: with a 10-point question and 2-point penalty, correct = +10 and wrong = −2. Timeout = 0.'}
+                    </p>
                   </button>
                 );
               })}
+            </div>
+
+            <div className="mt-3 rounded-2xl border border-cyan-400/25 bg-cyan-500/5 p-4 text-xs leading-relaxed text-slate-300">
+              <p className="font-semibold text-cyan-200">How to choose</p>
+              <p className="mt-1">
+                {gameType === 'LIVE_QUIZ'
+                  ? 'Official PDF is the Buildathon Live Quiz rule: 500 base points plus the whole seconds remaining. Accuracy Only ignores speed; Accuracy + Speed uses each question’s base points plus remaining seconds; Negative Marking deducts your configured penalty for a wrong submitted answer.'
+                  : 'For Tug of War, Official PDF follows the document: each correct answer adds that question’s configured points to the team; wrong answers add zero. Accuracy + Speed and Negative Marking are optional custom variations. The rope moves from the server-calculated team score difference.'}
+              </p>
+              <p className="mt-2 text-slate-400">
+                Tie-breaker: if total scores are equal, the player / team with the lower total answer time ranks higher.
+              </p>
             </div>
 
             {scoringProfile === 'ACCURACY_NEGATIVE' && (
