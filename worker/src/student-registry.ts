@@ -40,6 +40,17 @@ function database(env: WorkerEnv): D1Database {
 }
 
 function normalizeEntry(value: StudentRegistryEntry): StudentRegistryEntry {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('INVALID_STUDENT_ENTRY');
+  }
+  if (typeof value.studentId !== 'string' || typeof value.fullName !== 'string') {
+    throw new Error('INVALID_STUDENT_ENTRY');
+  }
+  for (const field of ['rollNumber', 'branch', 'section'] as const) {
+    if (value[field] !== undefined && typeof value[field] !== 'string') {
+      throw new Error(`INVALID_STUDENT_FIELD:${field}`);
+    }
+  }
   const studentId = value.studentId.trim().toUpperCase();
   const fullName = value.fullName.trim().replace(/\\s+/g, ' ');
   if (!/^(?:\\d{7}|[ONSR]\\d{6})$/.test(studentId)) {
@@ -79,9 +90,9 @@ export async function searchStudents(
   const q = query.trim().slice(0, 120);
   const rows = q
     ? await db.prepare(`SELECT * FROM students
-        WHERE student_id = ?1 OR full_name LIKE ?2 OR roll_number LIKE ?2
+        WHERE student_id = ?1 OR full_name LIKE ?2 ESCAPE '\\\\' OR roll_number LIKE ?2 ESCAPE '\\\\'
         ORDER BY full_name COLLATE NOCASE LIMIT ?3`)
-        .bind(q.toUpperCase(), `%${q.replace(/[\\%_]/g, '')}%`, Math.min(Math.max(limit, 1), 200))
+        .bind(q.toUpperCase(), `%${q.replace(/[\\%_]/g, '\\\\.bind(q.toUpperCase(), `%${q.replace(/[\\%_]/g, '')}%`, Math.min(Math.max(limit, 1), 200))')}%`, Math.min(Math.max(limit, 1), 200))
         .all<StudentDbRow>()
     : await db.prepare('SELECT * FROM students ORDER BY full_name COLLATE NOCASE LIMIT ?1')
         .bind(Math.min(Math.max(limit, 1), 200))
