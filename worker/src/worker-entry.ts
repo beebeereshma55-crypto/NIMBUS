@@ -774,8 +774,42 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
           if (!registered) {
             return errorResponse('NOT_FOUND', 'Match not found', 404);
           }
-          const data = await getRoomStub(env, matchId).getAdminParticipants();
-          return jsonResponse(data);
+          const room = getRoomStub(env, matchId);
+          const [data, engine] = await Promise.all([room.getAdminParticipants(), room.getEngineSnapshot()]);
+          return jsonResponse({
+            matchId,
+            gameType: engine.gameType,
+            status: engine.status,
+            maxParticipants: engine.maxParticipants ?? 200,
+            summary: {
+              total: data.summary.total,
+              connected: data.summary.connected,
+              disconnected: data.summary.disconnected,
+              revoked: data.summary.revoked,
+              teamACount: data.summary.teamA,
+              teamBCount: data.summary.teamB,
+              rejectedAttempts: data.rejectedAttempts.length,
+            },
+            participants: data.participants.map((participant) => ({
+              participantId: participant.participantId,
+              studentId: participant.studentId,
+              displayName: participant.displayName,
+              rollNumber: participant.rollNumber,
+              branch: participant.branch,
+              section: participant.section,
+              teamId: participant.teamId,
+              joinedAtMs: participant.joinedAtMs,
+              scoreMilli: participant.scoreMilli ?? 0,
+              totalAnswerTimeMs: participant.totalAnswerTimeMs ?? 0,
+              correctCount: participant.correctCount ?? 0,
+              wrongCount: participant.wrongCount ?? 0,
+              unansweredCount: participant.unansweredCount ?? 0,
+              tabSwitchCount: participant.visibilityChangeCount,
+              connectionStatus: participant.revoked ? 'REVOKED' : participant.connected ? 'CONNECTED' : 'DISCONNECTED',
+              lastSeenAtMs: participant.disconnectedAtMs,
+            })),
+            rejectedJoinAttempts: data.rejectedAttempts,
+          });
         }
 
         const participantRemovalRoute = /^participants\/([^/]+)\/(remove|restore)$/.exec(subPath);
