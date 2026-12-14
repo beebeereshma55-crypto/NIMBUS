@@ -192,6 +192,64 @@ describe('13-Phase Upgrade Durable Object Integration', () => {
     expect(partJson.rejectedAttempts[0].reasonCode).toBe('ROSTER_NOT_AUTHORIZED');
   });
 
+  it('removes and restores a QR participant only through the waiting-room admin controls', async () => {
+    const headers = await adminHeaders();
+    const createRes = await SELF.fetch('http://localhost/api/matches', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(makeCustomQuizBody('req_remove_restore_01')),
+    });
+    expect(createRes.status).toBe(201);
+    const created = (await createRes.json()) as { match: { matchId: string } };
+    const matchId = created.match.matchId;
+
+    const openRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/commands`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ commandId: 'cmd_open_remove_01', command: 'OPEN_LOBBY' }),
+    });
+    expect(openRes.status).toBe(200);
+
+    const joinRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/join`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ studentId: '2300101', displayName: 'QR Student' }),
+    });
+    expect(joinRes.status).toBe(201);
+    const joined = (await joinRes.json()) as { participantId: string };
+    expect(joined.participantId).toBeTruthy();
+
+    const removeRes = await SELF.fetch(
+      `http://localhost/api/matches/${matchId}/participants/${joined.participantId}/remove`,
+      { method: 'POST', headers },
+    );
+    expect(removeRes.status).toBe(200);
+
+    const removedRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/participants`, { headers });
+    const removedBody = (await removedRes.json()) as {
+      participants: Array<{ participantId: string; removed: boolean; connectionStatus: string }>;
+      summary: { total: number };
+    };
+    const removed = removedBody.participants.find((p) => p.participantId === joined.participantId);
+    expect(removed?.removed).toBe(true);
+    expect(removed?.connectionStatus).toBe('REVOKED');
+    expect(removedBody.summary.total).toBe(1);
+
+    const restoreRes = await SELF.fetch(
+      `http://localhost/api/matches/${matchId}/participants/${joined.participantId}/restore`,
+      { method: 'POST', headers },
+    );
+    expect(restoreRes.status).toBe(200);
+
+    const restoredRes = await SELF.fetch(`http://localhost/api/matches/${matchId}/participants`, { headers });
+    const restoredBody = (await restoredRes.json()) as {
+      participants: Array<{ participantId: string; removed: boolean; connectionStatus: string }>;
+    };
+    const restored = restoredBody.participants.find((p) => p.participantId === joined.participantId);
+    expect(restored?.removed).toBe(false);
+    expect(restored?.connectionStatus).toBe('DISCONNECTED');
+  });
+
   it('persists jumbled questions and returns per-question analytics in admin results', async () => {
     const headers = await adminHeaders();
 
