@@ -52,7 +52,7 @@ test('stageStudentRosterImport maps IDNO/ID Number distinctly from RNO/Roll Numb
     'R123456,STUDENT R',
     '1234567,LEGACY NUMERIC',
     'A123456,INVALID PREFIX',
-  ].join('\\n');
+  ].join('\n');
   const prefixes = await stageStudentRosterImport({ fileName: 'prefixes.csv', textContent: prefixesCsv });
   assert.deepEqual(prefixes.validEntries.map((entry) => entry.studentId), [
     'O123456', 'N123456', 'S123456', 'R123456', '1234567',
