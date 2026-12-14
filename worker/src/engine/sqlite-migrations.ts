@@ -379,6 +379,14 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
         ON join_attempts (attempted_at_ms DESC);`,
     ],
   },
+  {
+    version: 9,
+    description: 'Add waiting-room participant removal and restoration audit fields',
+    statements: [
+      `ALTER TABLE participants ADD COLUMN removed_at_ms INTEGER;`,
+      `ALTER TABLE participants ADD COLUMN removed_by_admin_id TEXT;`,
+    ],
+  },
 ];
 
 /**
