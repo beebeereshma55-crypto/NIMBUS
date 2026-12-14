@@ -3,7 +3,7 @@ import test from 'node:test';
 import { StudentIdSchema, RosterStudentIdSchema } from '../contracts/api';
 
 test('student IDs accept seven numeric digits and the four approved letter prefixes', () => {
-  for (const value of ['1234567', 'O123456', 'N123456', 'S123456', 'R123456']) {
+  for (const value of ['1234567', 'O123456', 'N123456', 'S123456', 'R123456', 'o123456', 'n123456', 's123456', 'r123456']) {
     assert.equal(StudentIdSchema.safeParse(value).success, true, value);
     assert.equal(RosterStudentIdSchema.safeParse(value).success, true, value);
   }
