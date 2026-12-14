@@ -2,6 +2,7 @@ import {
   AlertTriangle,
   CheckCircle2,
   Database,
+  Pencil,
   RefreshCw,
   Search,
   ToggleLeft,
@@ -34,6 +35,9 @@ export function StudentRegistryWorkspace({ api }: { readonly api?: NimbusApiClie
   const [showDiagnostics, setShowDiagnostics] = useState(false);
   const [busy, setBusy] = useState(false);
   const [togglingId, setTogglingId] = useState<string | null>(null);
+  const [editingStudent, setEditingStudent] = useState<StudentRegistryRecord | null>(null);
+  const [editForm, setEditForm] = useState({ fullName: '', rollNumber: '', branch: '', section: '' });
+  const [savingEdit, setSavingEdit] = useState(false);
   const [message, setMessage] = useState('');
   const [error, setError] = useState('');
 
@@ -125,6 +129,26 @@ export function StudentRegistryWorkspace({ api }: { readonly api?: NimbusApiClie
     } finally {
       setTogglingId(null);
     }
+  }
+
+  function beginEdit(student: StudentRegistryRecord): void {
+    setEditingStudent(student);
+    setEditForm({ fullName: student.fullName, rollNumber: student.rollNumber ?? '', branch: student.branch ?? '', section: student.section ?? '' });
+    setError(''); setMessage('');
+  }
+
+  async function saveStudentEdit(): Promise<void> {
+    if (!editingStudent) return;
+    setSavingEdit(true); setError(''); setMessage('');
+    try {
+      const result = await client.updateStudentDetails(editingStudent.studentId, editForm);
+      setRows((current) => current.map((row) => row.studentId === editingStudent.studentId ? result.student : row));
+      setEditingStudent(null);
+      setMessage(`Updated details for ${result.student.studentId}. Student ID remains unchanged.`);
+      await loadStudents();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not update student details.');
+    } finally { setSavingEdit(false); }
   }
 
   return (
@@ -356,7 +380,7 @@ export function StudentRegistryWorkspace({ api }: { readonly api?: NimbusApiClie
                 <th className="px-3.5 py-2.5">Class Roll No.</th>
                 <th className="px-3.5 py-2.5">Branch / Section</th>
                 <th className="px-3.5 py-2.5">Status</th>
-                <th className="px-3.5 py-2.5 text-right">Access</th>
+                <th className="px-3.5 py-2.5 text-right">Actions</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-slate-800/70 text-slate-200">
@@ -384,6 +408,11 @@ export function StudentRegistryWorkspace({ api }: { readonly api?: NimbusApiClie
                     </span>
                   </td>
                   <td className="px-3.5 py-2.5 text-right">
+                    <div className="inline-flex items-center gap-1.5">
+                    <button type="button" onClick={() => beginEdit(row)}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-700 px-2.5 py-1 text-[11px] font-medium text-cyan-200 hover:border-cyan-400">
+                      <Pencil className="h-3.5 w-3.5" /> Edit
+                    </button>
                     <button
                       type="button"
                       disabled={togglingId === row.studentId}
@@ -402,6 +431,7 @@ export function StudentRegistryWorkspace({ api }: { readonly api?: NimbusApiClie
                         </>
                       )}
                     </button>
+                    </div>
                   </td>
                 </tr>
               ))}
@@ -419,6 +449,27 @@ export function StudentRegistryWorkspace({ api }: { readonly api?: NimbusApiClie
           </table>
         </div>
       </div>
+
+      {editingStudent && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4" role="dialog" aria-modal="true" aria-labelledby="edit-student-title">
+          <div className="w-full max-w-lg space-y-4 rounded-2xl border border-slate-700 bg-[#0b1224] p-5 shadow-2xl">
+            <div><h3 id="edit-student-title" className="text-lg font-bold text-white">Edit student details</h3>
+              <p className="mt-1 text-xs text-slate-400">Student ID <strong className="font-mono text-cyan-200">{editingStudent.studentId}</strong> is permanent and cannot be changed here.</p></div>
+            <div className="grid gap-3 sm:grid-cols-2">
+              {([['fullName','Full name',true],['rollNumber','Class roll number',false],['branch','Branch',false],['section','Section',false]] as const).map(([field,label,required]) => (
+                <label key={field} className="space-y-1 text-xs text-slate-300">{label}
+                  <input required={required} value={editForm[field]} onChange={(event) => setEditForm((current) => ({ ...current, [field]: event.target.value }))}
+                    className="w-full rounded-xl border border-slate-700 bg-[#070c1b] px-3 py-2.5 text-sm text-white outline-none focus:border-cyan-400" />
+                </label>
+              ))}
+            </div>
+            <div className="flex justify-end gap-2">
+              <Button type="button" variant="ghost" onClick={() => setEditingStudent(null)}>Cancel</Button>
+              <Button type="button" loading={savingEdit} disabled={savingEdit || !editForm.fullName.trim()} onClick={() => void saveStudentEdit()}>Save changes</Button>
+            </div>
+          </div>
+        </div>
+      )}
 
       {message && (
         <p
