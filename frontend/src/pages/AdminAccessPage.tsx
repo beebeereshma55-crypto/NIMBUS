@@ -31,6 +31,7 @@ import {
 import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import { QuestionBankWorkspace } from '../components/admin/QuestionBankWorkspace';
+import { StudentRegistryWorkspace } from '../components/admin/StudentRegistryWorkspace';
 import { LeaderboardTable } from '../components/arena/LeaderboardTable';
 import { QrCodeCard } from '../components/arena/QrCodeCard';
 import { TugOfWarRope3D } from '../components/arena/TugOfWarRope3D';
@@ -92,7 +93,7 @@ import type {
   RealtimeStatus,
 } from '../lib/realtime-client';
 
-type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'archive' | 'security';
+type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'students' | 'archive' | 'security';
 
 interface MatchDetails {
   readonly registry: CoordinatorMatchSummary;
@@ -1112,6 +1113,7 @@ export function AdminAccessPage() {
               { id: 'create', label: 'Create Match', icon: Plus },
               { id: 'live', label: 'Live Control', icon: PlayCircle },
               { id: 'questions', label: 'Question Bank', icon: BookOpen },
+              { id: 'students', label: 'Students', icon: Users },
               { id: 'archive', label: 'Results & Archive', icon: Archive },
               { id: 'security', label: 'Password & Security', icon: Lock },
             ] as const
@@ -2385,6 +2387,8 @@ export function AdminAccessPage() {
         )}
 
         {/* TAB 5: RESULTS & ARCHIVE */}
+        {activeTab === 'students' && <StudentRegistryWorkspace api={api} />}
+
         {activeTab === 'archive' && (
           <div className="space-y-6">
             <section className="surface-panel rounded-3xl p-6">
