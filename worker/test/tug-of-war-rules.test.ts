@@ -414,7 +414,7 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
     });
     expect(speedCorrect.scoreDeltaMilli).toBe(150_000);
 
-    // 3. OFFICIAL_PDF: 500 base + floor(remainingSec) = 500 + 50 = 550
+    // 3. OFFICIAL_PDF Tug rule: configured base points only (Live Quiz speed formula is separate).
     const officialCorrect = scoreTugOfWarAnswer({
       isCorrect: true,
       basePoints: 100,
@@ -424,7 +424,7 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
       deadlineAtMs: deadline,
       scoringProfile: 'OFFICIAL_PDF',
     });
-    expect(officialCorrect.scoreDeltaMilli).toBe(550_000);
+    expect(officialCorrect.scoreDeltaMilli).toBe(100_000);
 
     // 4. ACCURACY_NEGATIVE: correct = basePoints, wrong = -negativeMarkingMilli (shifts rope toward opponent!)
     const negWrong = scoreTugOfWarAnswer({
