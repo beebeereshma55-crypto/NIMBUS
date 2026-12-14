@@ -113,7 +113,7 @@ export const SCORING_PROFILES: readonly ScoringProfileOption[] = [
     label: 'Accuracy + Speed',
     shortLabel: 'Accuracy + Speed',
     liveQuizSummary: 'Base points plus remaining whole seconds bonus for fast correct answers.',
-    tugOfWarSummary: 'Configured question base points for each correct answer; answer speed does not change points.',
+    tugOfWarSummary: 'Question base points plus remaining whole seconds for each correct answer; faster correct answers earn more points.',
     supportsNegativeMarking: false,
   },
   {
