@@ -481,6 +481,7 @@ export interface AdminParticipantView {
   readonly unansweredCount: number;
   readonly tabSwitchCount: number;
   readonly connectionStatus: 'CONNECTED' | 'DISCONNECTED' | 'REVOKED';
+  readonly removed: boolean;
   readonly lastSeenAtMs: number | null;
 }
 
