@@ -778,6 +778,18 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
           return jsonResponse(data);
         }
 
+        const participantRemovalRoute = /^participants\/([^/]+)\/(remove|restore)$/.exec(subPath);
+        if (participantRemovalRoute && request.method === 'POST') {
+          const adminId = await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) return errorResponse('NOT_FOUND', 'Match not found', 404);
+          const participantId = decodeURIComponent(participantRemovalRoute[1]);
+          const result = participantRemovalRoute[2] === 'remove'
+            ? await getRoomStub(env, matchId).removeWaitingRoomParticipant({ adminId, participantId })
+            : await getRoomStub(env, matchId).restoreWaitingRoomParticipant({ adminId, participantId });
+          return jsonResponse(result);
+        }
+
         // Admin host session bootstrap: POST /api/matches/:matchId/host-session
         if (request.method === 'POST' && subPath === 'host-session') {
           const adminId = await requireAdmin(request, env);
