@@ -18,6 +18,7 @@ import {
   AdminChangePasswordRequestSchema,
   AdminLoginRequestSchema,
   SafeIdSchema,
+  AuthorizedRosterEntrySchema,
 } from './protocol/http-schemas';
 
 export { GameCoordinator, GameRoom, QuestionBank };
@@ -525,7 +526,17 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
           if (!body || typeof body !== 'object' || !Array.isArray((body as { entries?: unknown }).entries)) {
             return errorResponse('INVALID_STUDENT_IMPORT', 'Expected an entries array.', 400);
           }
-          const entries = (body as { entries: StudentRegistryEntry[] }).entries;
+          const rawEntries = (body as { entries: unknown[] }).entries;
+          if (rawEntries.length < 1 || rawEntries.length > 1000) {
+            return errorResponse('INVALID_STUDENT_IMPORT', 'Import must contain between 1 and 1000 rows.', 400);
+          }
+          const parsedEntries = rawEntries.map((entry) => AuthorizedRosterEntrySchema.safeParse(entry));
+          const invalidIndex = parsedEntries.findIndex((entry) => !entry.success);
+          if (invalidIndex >= 0) {
+            const issue = parsedEntries[invalidIndex];
+            return errorResponse('INVALID_STUDENT_IMPORT', `Invalid student row ${invalidIndex + 1}: ${issue.success ? '' : issue.error.issues[0]?.message ?? 'Invalid row'}`, 400);
+          }
+          const entries = parsedEntries.map((entry) => (entry as { success: true; data: StudentRegistryEntry }).data);
           try {
             const result = await importStudents(env, adminId, entries);
             return jsonResponse({ result }, 201);
