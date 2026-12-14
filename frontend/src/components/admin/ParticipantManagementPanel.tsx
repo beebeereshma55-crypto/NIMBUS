@@ -46,6 +46,7 @@ export function ParticipantManagementPanel({
 
   const [confirmRevokeId, setConfirmRevokeId] = useState<string | null>(null);
   const [revokingId, setRevokingId] = useState<string | null>(null);
+  const [removingId, setRemovingId] = useState<string | null>(null);
   const [showRejected, setShowRejected] = useState(false);
 
   const loadParticipants = useCallback(async () => {
@@ -106,6 +107,20 @@ export function ParticipantManagementPanel({
       await loadParticipants();
     } finally {
       setRevokingId(null);
+    }
+  }
+
+  async function changeRemoval(p: AdminParticipantView, restore: boolean): Promise<void> {
+    setRemovingId(p.participantId);
+    setError('');
+    try {
+      if (restore) await api.restoreWaitingRoomParticipant(matchId, p.participantId);
+      else await api.removeWaitingRoomParticipant(matchId, p.participantId);
+      await loadParticipants();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Unable to update participant access.');
+    } finally {
+      setRemovingId(null);
     }
   }
 
@@ -323,7 +338,17 @@ export function ParticipantManagementPanel({
                 </td>
                 <td className="px-3.5 py-2.5 text-right">
                   {p.connectionStatus === 'REVOKED' ? (
-                    <span className="text-[11px] text-slate-500">Session revoked</span>
+                    <Button type="button" size="sm" variant="secondary" loading={removingId === p.participantId}
+                      disabled={data?.status !== 'LOBBY' || removingId !== null}
+                      onClick={() => void changeRemoval(p, true)}>Restore</Button>
+                  ) : data?.status === 'LOBBY' ? (
+                    <Button type="button" size="sm" variant="danger" loading={removingId === p.participantId}
+                      disabled={removingId !== null}
+                      onClick={() => {
+                        if (window.confirm(`Remove ${p.displayName} from this waiting room? They will be disconnected and cannot rejoin until restored.`)) {
+                          void changeRemoval(p, false);
+                        }
+                      }}>Remove</Button>
                   ) : confirmRevokeId === p.participantId ? (
                     <div className="inline-flex items-center gap-1.5">
                       <Button
