@@ -734,7 +734,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       .exec<QuestionRow>('SELECT * FROM match_questions ORDER BY question_index ASC')
       .toArray();
     const participants = this.sql
-      .exec<ParticipantRow>('SELECT * FROM participants ORDER BY participant_id ASC')
+      .exec<ParticipantRow>('SELECT * FROM participants WHERE removed_at_ms IS NULL ORDER BY participant_id ASC')
       .toArray();
     const answers = this.sql
       .exec<AcceptedAnswerRow>('SELECT * FROM accepted_answers ORDER BY question_index ASC')
@@ -1538,7 +1538,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
         }
 
         const currentCount = this.sql
-          .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM participants')
+          .exec<{ cnt: number }>('SELECT COUNT(*) AS cnt FROM participants WHERE removed_at_ms IS NULL')
           .one().cnt;
         if (currentCount >= config.maxParticipants) {
           throw new GameRoomError(
@@ -2390,7 +2390,7 @@ export class GameRoom extends DurableObject<WorkerEnv> {
               nowMs,
             );
             const allParticipants = this.sql
-              .exec<ParticipantRow>('SELECT * FROM participants ORDER BY joined_at_ms ASC')
+              .exec<ParticipantRow>('SELECT * FROM participants WHERE removed_at_ms IS NULL ORDER BY joined_at_ms ASC')
               .toArray();
             for (const p of allParticipants) {
               const order = p.question_order_json
@@ -3631,11 +3631,11 @@ export class GameRoom extends DurableObject<WorkerEnv> {
       rejectedAttempts,
       summary: {
         total: participants.length,
-        connected: participants.filter((p) => p.connected).length,
+        connected: participants.filter((p) => p.connected && !p.removed_at_ms).length,
         disconnected: participants.filter((p) => !p.connected && !p.revoked).length,
         revoked: participants.filter((p) => p.revoked).length,
-        teamA: participants.filter((p) => p.teamId === 'A').length,
-        teamB: participants.filter((p) => p.teamId === 'B').length,
+        teamA: participants.filter((p) => p.teamId === 'A' && !p.removed_at_ms).length,
+        teamB: participants.filter((p) => p.teamId === 'B' && !p.removed_at_ms).length,
       },
     };
   }
