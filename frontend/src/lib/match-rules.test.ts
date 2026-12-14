@@ -7,8 +7,10 @@ import {
   classifyAdminMatchResultsState,
   formatDurationMs,
   formatScoreMilli,
+  formatTimerMode,
   getAvailableHostCommands,
   ropePositionToLeftPercent,
+  selectQuestionsForMatch,
 } from './match-rules';
 import { generateQrMatrix } from './qr-code';
 
@@ -139,15 +141,17 @@ test('buildJoinLink and generateQrMatrix produce valid link and square QR matrix
   assert.equal(matrix[3][3], true);
 });
 
-test('buildCreateMatchPayload omits unsupported Live Quiz customConfig overrides for Tug of War Custom Mode', () => {
+test('buildCreateMatchPayload supports scoringProfile and wholeQuizTimerSec for Tug of War Custom Mode while omitting Live Quiz-only options', () => {
   const payload = buildCreateMatchPayload({
     requestId: 'req_tug_custom_01',
     title: 'Custom Tug Round',
     gameType: 'TUG_OF_WAR',
     mode: 'CUSTOM',
-    resultRevealPolicy: 'IMMEDIATE',
+    resultRevealPolicy: 'AFTER_ADMIN_PUBLISH',
     officialTimeLimitSec: 60,
     maxParticipants: 500,
+    jumbleQuestions: true,
+    usePermanentStudentRegistry: true,
     questions: [
       {
         questionId: 'q_tug_01',
@@ -164,6 +168,7 @@ test('buildCreateMatchPayload omits unsupported Live Quiz customConfig overrides
       },
     ],
     customOptions: {
+      scoringProfile: 'ACCURACY_NEGATIVE',
       negativeMarkingPoints: 50,
       allowAnswerChange: true,
       allowCustomNavigation: true,
@@ -174,7 +179,13 @@ test('buildCreateMatchPayload omits unsupported Live Quiz customConfig overrides
   assert.equal(payload.gameType, 'TUG_OF_WAR');
   assert.equal(payload.mode, 'CUSTOM');
   assert.equal(payload.config?.maxParticipants, 10);
-  assert.equal(payload.config?.customConfig, undefined);
+  assert.equal(payload.config?.jumbleQuestions, true);
+  assert.equal(payload.config?.usePermanentStudentRegistry, true);
+  assert.equal(payload.config?.customConfig?.scoringProfile, 'ACCURACY_NEGATIVE');
+  assert.equal(payload.config?.customConfig?.negativeMarkingMilli, 50_000);
+  assert.equal(payload.config?.customConfig?.wholeQuizTimerSec, 300);
+  assert.equal(payload.config?.customConfig?.allowAnswerChange, undefined);
+  assert.equal(payload.config?.customConfig?.allowCustomNavigation, undefined);
 });
 
 test('canStudentChangeAnswer locks Competition Mode, Tug of War, expired deadlines, and unadvertised Custom Mode', () => {
@@ -396,3 +407,44 @@ test('buildCreateMatchPayload enforces Official PDF Tug +1 scoring, Tug Unique a
   assert.equal(speedQuiz.config?.customConfig?.scoringProfile, 'ACCURACY_PLUS_SPEED');
   assert.equal(speedQuiz.config?.customConfig?.negativeMarkingMilli, 0);
 });
+
+test('selectQuestionsForMatch enforces exact admin question count and never silently selects fewer', () => {
+  const pool = [1, 2, 3, 4].map((idx) => ({
+    questionId: `q_${idx}`,
+    orderIndex: idx - 1,
+    prompt: `Question ${idx}`,
+    options: [
+      { optionId: 'a', label: 'A' },
+      { optionId: 'b', label: 'B' },
+    ],
+    correctOptionId: 'a',
+    explanation: '',
+    timeLimitSec: 30,
+    basePoints: 100,
+  }));
+
+  const exact = selectQuestionsForMatch(pool, 3);
+  assert.equal(exact.ok, true);
+  assert.equal(exact.availableCount, 4);
+  assert.equal(exact.requestedCount, 3);
+  assert.deepEqual(
+    exact.selected.map((q) => q.questionId),
+    ['q_1', 'q_2', 'q_3'],
+  );
+
+  const shortage = selectQuestionsForMatch(pool, 6);
+  assert.equal(shortage.ok, false);
+  assert.equal(shortage.availableCount, 4);
+  assert.equal(shortage.requestedCount, 6);
+  assert.equal(shortage.selected.length, 0);
+  assert.match(shortage.error ?? '', /only has 4/i);
+
+  const empty = selectQuestionsForMatch([], 2);
+  assert.equal(empty.ok, false);
+  assert.equal(empty.availableCount, 0);
+
+  assert.equal(formatTimerMode('PER_QUESTION'), 'Per-Question Timer');
+  assert.equal(formatTimerMode('WHOLE_QUIZ'), 'Whole-Quiz Timer');
+  assert.equal(formatTimerMode('WHOLE_QUIZ', 300), 'Whole-Quiz Timer (5m)');
+});
+

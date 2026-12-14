@@ -430,6 +430,59 @@ export class GameCoordinator extends DurableObject<WorkerEnv> {
     });
   }
 
+  /**
+   * Safely deletes a completed or cancelled match from coordinator registry and cleans its GameRoom.
+   * Strictly rejects deleting any active match (CREATED, LOBBY, IN_PROGRESS, PAUSED, INTERRUPTED).
+   */
+  public async deleteMatch(matchId: string): Promise<{
+    readonly deleted: true;
+    readonly matchId: string;
+    readonly previousStatus: MatchStatus;
+  }> {
+    if (!SafeIdSchema.safeParse(matchId).success) {
+      throw new CoordinatorError('INVALID_IDENTIFIER', 'Invalid matchId format', 400);
+    }
+
+    await this.reconcileActiveMatch();
+    const existing = await this.getMatchStatus(matchId);
+    if (!existing) {
+      throw new CoordinatorError('NOT_FOUND', 'Match not found', 404);
+    }
+
+    if (
+      existing.status === 'CREATED' ||
+      existing.status === 'LOBBY' ||
+      existing.status === 'IN_PROGRESS' ||
+      existing.status === 'PAUSED' ||
+      existing.status === 'INTERRUPTED'
+    ) {
+      throw new CoordinatorError(
+        'ACTIVE_MATCH_DELETE_FORBIDDEN',
+        `Cannot delete active competition in status "${existing.status}". End or cancel the competition first.`,
+        409,
+      );
+    }
+
+    const roomNamespace = this.env.GAME_ROOM as unknown as DurableObjectNamespace<GameRoom>;
+    const roomStub = roomNamespace.getByName(matchId);
+    try {
+      await roomStub.deleteMatchData();
+    } catch {
+      // Room may already be empty or uninitialized; proceed with coordinator cleanup.
+    }
+
+    this.ctx.storage.transactionSync(() => {
+      this.sql.exec('DELETE FROM coordinator_idempotency WHERE match_id = ?', matchId);
+      this.sql.exec('DELETE FROM matches_registry WHERE match_id = ?', matchId);
+    });
+
+    return {
+      deleted: true,
+      matchId,
+      previousStatus: existing.status,
+    };
+  }
+
   private ensureRevokedTokensCache(): Map<string, number> {
     if (this.revokedTokensCache) {
       return this.revokedTokensCache;

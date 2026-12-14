@@ -9,6 +9,7 @@ import {
   validateUniqueAllocationQuestionCount,
   resolveTugOfWarMatchRules,
   scoreTugOfWarAnswer,
+  shuffleQuestionOrderCrypto,
   TUG_ROPE_CENTER,
   TUG_ROPE_MAX,
   TUG_ROPE_MIN,
@@ -384,4 +385,73 @@ describe('Phase 5 Tug of War Standalone Rules Module', () => {
     expect(progress.leaderTeamId).toBe('A');
     expect(progress.ropePosition).toBe(33);
   });
+
+  test('supports all 4 scoring profiles for Tug of War and drives rope position accordingly', () => {
+    const qStart = 1_797_000_000_000;
+    const deadline = qStart + 60_000;
+
+    // 1. ACCURACY_ONLY: basePoints only, no speed bonus, wrong = 0
+    const accCorrect = scoreTugOfWarAnswer({
+      isCorrect: true,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 10_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'ACCURACY_ONLY',
+    });
+    expect(accCorrect.scoreDeltaMilli).toBe(100_000);
+
+    // 2. ACCURACY_PLUS_SPEED: basePoints + floor(remainingSec) = 100 + 50 = 150
+    const speedCorrect = scoreTugOfWarAnswer({
+      isCorrect: true,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 10_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'ACCURACY_PLUS_SPEED',
+    });
+    expect(speedCorrect.scoreDeltaMilli).toBe(150_000);
+
+    // 3. OFFICIAL_PDF Tug rule: configured base points only (Live Quiz speed formula is separate).
+    const officialCorrect = scoreTugOfWarAnswer({
+      isCorrect: true,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 10_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'OFFICIAL_PDF',
+    });
+    expect(officialCorrect.scoreDeltaMilli).toBe(100_000);
+
+    // 4. ACCURACY_NEGATIVE: correct = basePoints, wrong = -negativeMarkingMilli (shifts rope toward opponent!)
+    const negWrong = scoreTugOfWarAnswer({
+      isCorrect: false,
+      basePoints: 100,
+      questionStartedAtMs: qStart,
+      acceptedAtMs: qStart + 5_000,
+      timeLimitSec: 60,
+      deadlineAtMs: deadline,
+      scoringProfile: 'ACCURACY_NEGATIVE',
+      negativeMarkingMilli: 25_000,
+    });
+    expect(negWrong.scoreDeltaMilli).toBe(-25_000);
+
+    // Verify negative Team A score moves rope toward Team B (< 0)
+    const ropeAfterNeg = computeTugRopePosition({
+      teamAScoreMilli: -25_000,
+      teamBScoreMilli: 0,
+      maxTeamPossibleScoreMilli: 100_000,
+    });
+    expect(ropeAfterNeg).toBeLessThan(0);
+
+    // CSPRNG server-side question jumbling preserves exact set without duplicates/omissions
+    const input = ['q1', 'q2', 'q3', 'q4', 'q5', 'q6'];
+    const shuffled = shuffleQuestionOrderCrypto(input);
+    expect(shuffled).toHaveLength(input.length);
+    expect([...shuffled].sort()).toEqual([...input].sort());
+  });
 });
+

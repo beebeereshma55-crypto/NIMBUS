@@ -138,6 +138,8 @@ export function QuestionBankWorkspace({
 
   const [packs, setPacks] = useState<LocalQuestionPack[]>(() => readStoredQuestionPacks());
   const [cloudSynced, setCloudSynced] = useState(false);
+  const [serverPackIds, setServerPackIds] = useState<ReadonlySet<string>>(() => new Set());
+  const [confirmDeletePackId, setConfirmDeletePackId] = useState<string | null>(null);
   const initialDraft = useRef(readDraft()).current;
 
   const [activePackId, setActivePackId] = useState<string | null>(() => packs[0]?.packId ?? null);
@@ -225,8 +227,8 @@ export function QuestionBankWorkspace({
       `- Return ONLY raw valid JSON (no markdown commentary before or after).`,
       `- Use unique questionId values matching ^[a-zA-Z0-9_-]{4,64}$ (e.g., q_001, q_002, ...).`,
       `- Set timeLimitSec = ${safeTime} and basePoints = ${safePoints}.`,
-      `- ${aiQuestionType === 'MULTIPLE_CHOICE' ? 'Official Competition Mode supports MULTIPLE_CHOICE only, with optionId a, b, c, d and exactly one valid correctOptionId.' : 'Provide acceptedAnswers array for whitespace/case-insensitive exact matching.'}`,
-      `- Avoid duplicate prompts or ambiguous answers.`,
+      `- ${aiQuestionType === 'MULTIPLE_CHOICE' ? 'Use MULTIPLE_CHOICE with optionId a, b, c, d and exactly one valid correctOptionId.' : 'Provide acceptedAnswers array for whitespace/case-insensitive exact matching.'}`,
+      `- Avoid duplicate prompts, ambiguous answers, or difficulty labels.`,
       ``,
       `Strict JSON schema:`,
       `{`,
@@ -276,6 +278,7 @@ export function QuestionBankWorkspace({
       .then((res) => {
         if (cancelled) return;
         setCloudSynced(true);
+        setServerPackIds(new Set(res.packs.map((p) => p.packId)));
         if (res.packs.length > 0) {
           const byId = new Map<string, LocalQuestionPack>();
           for (const p of res.packs) byId.set(p.packId, p);
@@ -451,11 +454,34 @@ export function QuestionBankWorkspace({
     const next = [copy, ...packs];
     persistPacks(next);
     selectPack(copy);
-    void apiClient.upsertQuestionPack(copy).catch(() => undefined);
+    void apiClient
+      .upsertQuestionPack(copy)
+      .then(() => {
+        setServerPackIds((prev) => new Set([...prev, copy.packId]));
+      })
+      .catch(() => undefined);
     setNotice(`Duplicated "${pack.title}" into a new saved pack.`);
   }
 
-  function deletePack(packId: string): void {
+  async function deletePack(packId: string): Promise<void> {
+    // Persist the deletion remotely before changing local state. A failed request must
+    // not leave the UI claiming that a server-backed pack was deleted.
+    if (apiClient && serverPackIds.has(packId)) {
+      try {
+        await apiClient.deleteQuestionPack(packId);
+      } catch (error) {
+        const message = error instanceof Error ? error.message : 'Unknown server error';
+        setNotice(`Could not delete question pack: ${message}`);
+        return;
+      }
+    }
+
+    setConfirmDeletePackId(null);
+    setServerPackIds((prev) => {
+      const nextSet = new Set(prev);
+      nextSet.delete(packId);
+      return nextSet;
+    });
     const next = packs.filter((p) => p.packId !== packId);
     persistPacks(next);
     if (activePackId === packId) {
@@ -464,9 +490,6 @@ export function QuestionBankWorkspace({
       } else {
         createNewPack();
       }
-    }
-    if (apiClient) {
-      void apiClient.deleteQuestionPack(packId).catch(() => undefined);
     }
     setNotice('Deleted question pack from Question Bank.');
   }
@@ -638,6 +661,7 @@ export function QuestionBankWorkspace({
         .upsertQuestionPack(savedPack)
         .then(() => {
           setCloudSynced(true);
+          setServerPackIds((prev) => new Set([...prev, savedPack.packId]));
           setNotice(
             `Saved "${savedPack.title}" (${normalized.length} validated questions) to browser & Worker QuestionBank.`,
           );
@@ -898,7 +922,17 @@ export function QuestionBankWorkspace({
                     onClick={() => selectPack(pack)}
                     className="w-full text-left"
                   >
-                    <p className="truncate text-sm font-semibold text-white">{pack.title}</p>
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="truncate text-sm font-semibold text-white">{pack.title}</p>
+                      <span
+                        className={[
+                          'shrink-0 font-mono text-[10px] font-medium',
+                          serverPackIds.has(pack.packId) ? 'text-emerald-300' : 'text-amber-300',
+                        ].join(' ')}
+                      >
+                        {serverPackIds.has(pack.packId) ? 'Server' : 'Local'}
+                      </span>
+                    </div>
                     <p className="mt-1 text-[11px] text-slate-400 tabular-nums">
                       {pack.topic} · {pack.questions.length}{' '}
                       {pack.questions.length === 1 ? 'question' : 'questions'}
@@ -1543,14 +1577,34 @@ export function QuestionBankWorkspace({
               </div>
 
               {activePack && (
-                <Button
-                  variant="danger"
-                  size="sm"
-                  onClick={() => deletePack(activePack.packId)}
-                  leftIcon={<Trash2 className="h-3.5 w-3.5" />}
-                >
-                  Delete Pack
-                </Button>
+                confirmDeletePackId === activePack.packId ? (
+                  <div className="flex items-center gap-2 rounded-xl border border-rose-500/40 bg-rose-500/10 px-3 py-1.5">
+                    <span className="text-xs text-rose-100">Delete &ldquo;{activePack.title}&rdquo;?</span>
+                    <Button
+                      variant="danger"
+                      size="sm"
+                      onClick={() => void deletePack(activePack.packId)}
+                    >
+                      Confirm Delete
+                    </Button>
+                    <Button
+                      variant="ghost"
+                      size="sm"
+                      onClick={() => setConfirmDeletePackId(null)}
+                    >
+                      Cancel
+                    </Button>
+                  </div>
+                ) : (
+                  <Button
+                    variant="danger"
+                    size="sm"
+                    onClick={() => setConfirmDeletePackId(activePack.packId)}
+                    leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+                  >
+                    Delete Pack
+                  </Button>
+                )
               )}
             </div>
           </div>
@@ -1677,8 +1731,8 @@ export function QuestionBankWorkspace({
                       }
                       className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
                     >
-                      <option value="MULTIPLE_CHOICE">Multiple Choice (Official Approved)</option>
-                      <option value="EXACT_MATCH">Exact-Match Blank (Custom Mode)</option>
+                      <option value="MULTIPLE_CHOICE">Multiple Choice (4 options a–d)</option>
+                      <option value="EXACT_MATCH">Exact-Match Short Answer</option>
                     </select>
                   </div>
                 </div>

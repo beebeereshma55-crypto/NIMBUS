@@ -88,17 +88,130 @@ export function formatRevealPolicy(policy: ResultRevealPolicy): string {
   }
 }
 
+export type TimerMode = 'PER_QUESTION' | 'WHOLE_QUIZ';
+
+export interface ScoringProfileOption {
+  readonly id: ScoringProfile;
+  readonly label: string;
+  readonly shortLabel: string;
+  readonly liveQuizSummary: string;
+  readonly tugOfWarSummary: string;
+  readonly supportsNegativeMarking: boolean;
+}
+
+export const SCORING_PROFILES: readonly ScoringProfileOption[] = [
+  {
+    id: 'ACCURACY_ONLY',
+    label: 'Accuracy Only',
+    shortLabel: 'Accuracy',
+    liveQuizSummary: 'Awards full question base points for each correct answer. No speed bonus or penalty.',
+    tugOfWarSummary: 'Each correct answer adds full base points and pulls the rope proportionally.',
+    supportsNegativeMarking: false,
+  },
+  {
+    id: 'ACCURACY_PLUS_SPEED',
+    label: 'Accuracy + Speed',
+    shortLabel: 'Accuracy + Speed',
+    liveQuizSummary: 'Base points plus remaining whole seconds bonus for fast correct answers.',
+    tugOfWarSummary: 'Question base points plus remaining whole seconds for each correct answer; faster correct answers earn more points.',
+    supportsNegativeMarking: false,
+  },
+  {
+    id: 'OFFICIAL_PDF',
+    label: 'Official PDF Scoring',
+    shortLabel: 'Official PDF',
+    liveQuizSummary: '500 base points plus remaining whole seconds for correct answers; 0 for wrong or unanswered.',
+    tugOfWarSummary: 'Official Tug rule: configured question base points for each correct answer; wrong answers earn 0.',
+    supportsNegativeMarking: false,
+  },
+  {
+    id: 'ACCURACY_NEGATIVE',
+    label: 'Accuracy + Negative Marking',
+    shortLabel: 'Negative Marking',
+    liveQuizSummary: 'Awards base points for correct answers and deducts the configured penalty for wrong answers.',
+    tugOfWarSummary: 'Correct answers pull the rope forward; wrong answers deduct points and give ground to the rival team.',
+    supportsNegativeMarking: true,
+  },
+] as const;
+
 export function formatScoringProfile(profile: ScoringProfile): string {
   switch (profile) {
     case 'OFFICIAL_PDF':
       return 'Official PDF Scoring (500 + speed bonus)';
     case 'ACCURACY_ONLY':
-      return 'Accuracy Only (base points, no speed/penalty)';
+      return 'Accuracy Only (base points)';
     case 'ACCURACY_PLUS_SPEED':
-      return 'Accuracy + Speed (base points + remaining sec)';
+      return 'Accuracy + Speed (base points + speed bonus)';
     case 'ACCURACY_NEGATIVE':
       return 'Accuracy + Negative Marking';
   }
+}
+
+export function formatTimerMode(timerMode: TimerMode, wholeQuizTimerSec?: number | null): string {
+  if (timerMode === 'WHOLE_QUIZ') {
+    if (wholeQuizTimerSec && wholeQuizTimerSec >= 10) {
+      const mins = Math.floor(wholeQuizTimerSec / 60);
+      const secs = wholeQuizTimerSec % 60;
+      return secs === 0
+        ? `Whole-Quiz Timer (${mins}m)`
+        : `Whole-Quiz Timer (${mins}m ${secs}s)`;
+    }
+    return 'Whole-Quiz Timer';
+  }
+  return 'Per-Question Timer';
+}
+
+export interface QuestionSubsetSelection {
+  readonly ok: boolean;
+  readonly selected: readonly MatchQuestionInput[];
+  readonly availableCount: number;
+  readonly requestedCount: number;
+  readonly error?: string;
+}
+
+/**
+ * Validates and slices the admin-selected question count from a question pack.
+ * Never silently selects fewer questions than requested.
+ */
+export function selectQuestionsForMatch(
+  pool: readonly MatchQuestionInput[],
+  requestedCount: number,
+): QuestionSubsetSelection {
+  const availableCount = pool.length;
+  const normalizedCount = Math.floor(requestedCount);
+  if (availableCount === 0) {
+    return {
+      ok: false,
+      selected: [],
+      availableCount: 0,
+      requestedCount: normalizedCount,
+      error: 'Selected question pack contains no questions.',
+    };
+  }
+  if (!Number.isFinite(normalizedCount) || normalizedCount < 1) {
+    return {
+      ok: false,
+      selected: [],
+      availableCount,
+      requestedCount: 0,
+      error: 'Select at least 1 question for the competition.',
+    };
+  }
+  if (normalizedCount > availableCount) {
+    return {
+      ok: false,
+      selected: [],
+      availableCount,
+      requestedCount: normalizedCount,
+      error: `Requested ${normalizedCount} questions, but the selected pack only has ${availableCount}. Reduce the question count or add more questions to the pack.`,
+    };
+  }
+  return {
+    ok: true,
+    selected: pool.slice(0, normalizedCount),
+    availableCount,
+    requestedCount: normalizedCount,
+  };
 }
 
 export function getAvailableHostCommands(
@@ -180,6 +293,9 @@ export interface BuildMatchConfigInput {
   readonly maxParticipants: number;
   readonly questionDistributionMode?: TugQuestionDistributionMode;
   readonly requireRosterVerification?: boolean;
+  readonly usePermanentStudentRegistry?: boolean;
+  readonly jumbleQuestions?: boolean;
+  readonly perQuestionTimeLimitOverrideSec?: number | null;
   readonly authorizedRoster?: readonly AuthorizedRosterEntry[];
   readonly questions: readonly MatchQuestionInput[];
   readonly customOptions?: {
@@ -224,7 +340,9 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
       timeLimitSec:
         input.mode === 'COMPETITION' && input.gameType === 'LIVE_QUIZ'
           ? input.officialTimeLimitSec
-          : q.timeLimitSec,
+          : input.perQuestionTimeLimitOverrideSec && input.perQuestionTimeLimitOverrideSec >= 5
+            ? Math.round(input.perQuestionTimeLimitOverrideSec)
+            : q.timeLimitSec,
       basePoints:
         input.mode === 'COMPETITION' && input.gameType === 'LIVE_QUIZ'
           ? 500
@@ -235,12 +353,20 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
   });
 
   const rosterFields =
-    input.requireRosterVerification && input.authorizedRoster && input.authorizedRoster.length > 0
+    input.usePermanentStudentRegistry
       ? {
           requireRosterVerification: true,
-          authorizedRoster: [...input.authorizedRoster],
+          usePermanentStudentRegistry: true,
         }
-      : {};
+      : input.requireRosterVerification && input.authorizedRoster && input.authorizedRoster.length > 0
+        ? {
+            requireRosterVerification: true,
+            authorizedRoster: [...input.authorizedRoster],
+          }
+        : {};
+
+  const jumbleField =
+    input.jumbleQuestions !== undefined ? { jumbleQuestions: Boolean(input.jumbleQuestions) } : {};
 
   if (input.mode === 'COMPETITION') {
     const cappedMax =
@@ -260,15 +386,22 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
           ? {
               officialTimeLimitSec: input.officialTimeLimitSec,
               maxParticipants: cappedMax,
+              ...jumbleField,
               ...rosterFields,
             }
           : {
               maxParticipants: cappedMax,
               questionDistributionMode: 'SHARED_SET',
+              ...jumbleField,
               ...rosterFields,
             },
     });
   }
+
+  const wholeQuizTimerSec =
+    input.customOptions?.wholeQuizTimerSec && input.customOptions.wholeQuizTimerSec >= 10
+      ? Math.round(input.customOptions.wholeQuizTimerSec)
+      : undefined;
 
   if (input.gameType === 'TUG_OF_WAR') {
     const cappedTugMax = Math.min(10, Math.max(2, input.maxParticipants));
@@ -284,6 +417,8 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
             ),
           )
         : 0;
+    const hasTugCustomConfig =
+      tugScoringProfile !== undefined || wholeQuizTimerSec !== undefined;
     return CreateMatchRequestSchema.parse({
       requestId: input.requestId,
       title: input.title.trim(),
@@ -294,12 +429,14 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
       config: {
         maxParticipants: cappedTugMax,
         questionDistributionMode: distributionMode,
+        ...jumbleField,
         ...rosterFields,
-        ...(tugScoringProfile
+        ...(hasTugCustomConfig
           ? {
               customConfig: {
-                scoringProfile: tugScoringProfile,
-                negativeMarkingMilli: tugNegMilli,
+                ...(tugScoringProfile ? { scoringProfile: tugScoringProfile } : {}),
+                ...(tugScoringProfile ? { negativeMarkingMilli: tugNegMilli } : {}),
+                ...(wholeQuizTimerSec !== undefined ? { wholeQuizTimerSec } : {}),
               },
             }
           : {}),
@@ -314,10 +451,6 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
   const resolvedProfile: ScoringProfile =
     input.customOptions?.scoringProfile ??
     (negMilli > 0 ? 'ACCURACY_NEGATIVE' : 'ACCURACY_ONLY');
-  const wholeQuizTimerSec =
-    input.customOptions?.wholeQuizTimerSec && input.customOptions.wholeQuizTimerSec >= 10
-      ? Math.round(input.customOptions.wholeQuizTimerSec)
-      : undefined;
 
   return CreateMatchRequestSchema.parse({
     requestId: input.requestId,
@@ -328,6 +461,7 @@ export function buildCreateMatchPayload(input: BuildMatchConfigInput): CreateMat
     questions: normalizedQuestions,
     config: {
       maxParticipants: Math.max(1, Math.min(2000, input.maxParticipants)),
+      ...jumbleField,
       ...rosterFields,
       customConfig: {
         scoringProfile: resolvedProfile,

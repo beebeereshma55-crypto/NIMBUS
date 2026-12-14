@@ -1,6 +1,7 @@
 import type {
   GameMode,
   GameType,
+  ScoringProfile,
   TieBreakOutcome,
   TugOfWarOutcome,
   TugOfWarTeamSummary,
@@ -463,10 +464,31 @@ export function generateTugParticipantQuestionOrder(params: {
 }
 
 /**
- * Server-authoritative Tug of War answer scoring and duration calculation.
- * - Correct answer earns exact `basePoints * 1000` milli-points.
- * - Incorrect or unanswered earns `0` points.
- * - Answer duration is bounded non-negative server milliseconds (`[0, timeLimitSec * 1000]`).
+ * Server-side cryptographically random Fisher-Yates shuffle for jumbled match question order.
+ * Output is persisted immediately in GameRoom SQLite so reconnects and reviews stay exact.
+ */
+export function shuffleQuestionOrderCrypto<T>(items: readonly T[]): T[] {
+  const result = [...items];
+  if (result.length <= 1) {
+    return result;
+  }
+  const randomValues = new Uint32Array(result.length);
+  crypto.getRandomValues(randomValues);
+  for (let i = result.length - 1; i > 0; i--) {
+    const j = randomValues[i] % (i + 1);
+    const tmp = result[i];
+    result[i] = result[j];
+    result[j] = tmp;
+  }
+  return result;
+}
+
+/**
+ * Server-authoritative Tug of War scoring.
+ * The Buildathon PDF specifies 500 + remaining seconds for Live Quiz only.
+ * Tug of War earns the question's configured base points for a correct answer;
+ * wrong answers earn zero in the Official PDF profile. Custom profiles remain selectable.
+ * Answer duration is bounded non-negative server milliseconds.
  */
 export function scoreTugOfWarAnswer(params: {
   readonly isCorrect: boolean;
@@ -475,12 +497,34 @@ export function scoreTugOfWarAnswer(params: {
   readonly acceptedAtMs: number;
   readonly timeLimitSec: number;
   readonly deadlineAtMs: number;
+  readonly scoringProfile?: ScoringProfile;
+  readonly negativeMarkingMilli?: number;
 }): TugScoredAnswer {
   const maxPerQuestionMs = Math.round(params.timeLimitSec * 1000);
   const clampedNowMs = Math.min(params.acceptedAtMs, params.deadlineAtMs);
   const rawElapsedMs = clampedNowMs - params.questionStartedAtMs;
   const answerDurationMs = Math.max(0, Math.min(maxPerQuestionMs, rawElapsedMs));
-  const scoreDeltaMilli = params.isCorrect ? params.basePoints * 1000 : 0;
+  const remainingMs = Math.max(0, maxPerQuestionMs - answerDurationMs);
+  const remainingWholeSeconds = Math.max(
+    0,
+    Math.min(params.timeLimitSec, Math.floor(remainingMs / 1000)),
+  );
+  const profile: ScoringProfile = params.scoringProfile ?? 'ACCURACY_ONLY';
+
+  let scoreDeltaMilli = 0;
+  if (params.isCorrect) {
+    if (profile === 'OFFICIAL_PDF') {
+      // Official Tug of War rule: correct answers earn configured question points.
+      // The 500 + remaining-seconds formula belongs to Official Live Quiz only.
+      scoreDeltaMilli = params.basePoints * 1000;
+    } else if (profile === 'ACCURACY_PLUS_SPEED') {
+      scoreDeltaMilli = (params.basePoints + remainingWholeSeconds) * 1000;
+    } else {
+      scoreDeltaMilli = params.basePoints * 1000;
+    }
+  } else if (profile === 'ACCURACY_NEGATIVE') {
+    scoreDeltaMilli = -Math.max(0, params.negativeMarkingMilli ?? 0);
+  }
 
   return {
     isCorrect: params.isCorrect,

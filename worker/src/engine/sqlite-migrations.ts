@@ -359,6 +359,34 @@ export const GAME_ROOM_MIGRATIONS: readonly SqlMigration[] = [
         ON match_roster (verified_participant_id);`,
     ],
   },
+  {
+    version: 8,
+    description: 'Add private participant registry metadata columns and join attempt audit log',
+    statements: [
+      `ALTER TABLE participants ADD COLUMN roll_number TEXT;`,
+      `ALTER TABLE participants ADD COLUMN branch TEXT;`,
+      `ALTER TABLE participants ADD COLUMN section TEXT;`,
+      `CREATE TABLE IF NOT EXISTS join_attempts (
+        attempt_id INTEGER PRIMARY KEY AUTOINCREMENT,
+        student_id TEXT NOT NULL,
+        display_name TEXT NOT NULL,
+        team_id TEXT,
+        reason_code TEXT NOT NULL,
+        message TEXT NOT NULL,
+        attempted_at_ms INTEGER NOT NULL
+      );`,
+      `CREATE INDEX IF NOT EXISTS idx_join_attempts_time
+        ON join_attempts (attempted_at_ms DESC);`,
+    ],
+  },
+  {
+    version: 9,
+    description: 'Add waiting-room participant removal and restoration audit fields',
+    statements: [
+      `ALTER TABLE participants ADD COLUMN removed_at_ms INTEGER;`,
+      `ALTER TABLE participants ADD COLUMN removed_by_admin_id TEXT;`,
+    ],
+  },
 ];
 
 /**

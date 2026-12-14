@@ -1,11 +1,12 @@
-import { z } from 'zod';
 import type {
   AdminChangePasswordRequest,
   AdminChangePasswordResponse,
   AdminMatchResultsResponse,
+  AdminParticipantsResponse,
   AdminSessionResponse,
   ApiErrorEnvelope,
   CreateMatchRequest,
+  DeleteMatchResponse,
   JoinMatchRequest,
   JoinMatchResponse,
   LocalQuestionPack,
@@ -13,6 +14,9 @@ import type {
   ParticipantMyResultsResponse,
   PublicMatchStatusResponse,
   ReconnectMatchResponse,
+  RosterJoinMatchRequest,
+  StudentRegistryRecord,
+  StudentSearchResponse,
   WorkerHealthResponse,
 } from '../contracts/api';
 import {
@@ -21,7 +25,7 @@ import {
   CreateMatchRequestSchema,
   JoinMatchRequestSchema,
   ReconnectHttpRequestSchema,
-  RosterStudentIdSchema,
+  RosterJoinMatchRequestSchema,
 } from '../contracts/api';
 
 export class ApiClientError extends Error {
@@ -152,17 +156,12 @@ export class NimbusApiClient {
 
   joinMatch(
     matchId: string,
-    input: JoinMatchRequest,
+    input: JoinMatchRequest | RosterJoinMatchRequest,
     rosterVerificationRequired = false,
   ): Promise<JoinMatchResponse> {
-    const schema = rosterVerificationRequired
-      ? z.object({
-          displayName: z.string().trim().min(1).max(48),
-          studentId: RosterStudentIdSchema,
-          teamId: z.enum(['A', 'B']).optional(),
-        })
-      : JoinMatchRequestSchema;
-    const body = schema.parse(input);
+    const body = rosterVerificationRequired
+      ? RosterJoinMatchRequestSchema.parse(input)
+      : JoinMatchRequestSchema.parse(input);
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/join`, {
       method: 'POST',
       body: JSON.stringify(body),
@@ -192,6 +191,30 @@ export class NimbusApiClient {
 
   matchDetails<T = unknown>(matchId: string): Promise<T> {
     return this.request(`/api/matches/${encodeURIComponent(matchId)}`, {}, true);
+  }
+
+  deleteMatch(matchId: string): Promise<DeleteMatchResponse> {
+    return this.request(
+      `/api/matches/${encodeURIComponent(matchId)}`,
+      { method: 'DELETE' },
+      true,
+    );
+  }
+
+  matchParticipants(matchId: string): Promise<AdminParticipantsResponse> {
+    return this.request(
+      `/api/matches/${encodeURIComponent(matchId)}/participants`,
+      {},
+      true,
+    );
+  }
+
+  removeWaitingRoomParticipant(matchId: string, participantId: string): Promise<{ readonly removed: boolean; readonly closedSockets: number }> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/participants/${encodeURIComponent(participantId)}/remove`, { method: 'POST' }, true);
+  }
+
+  restoreWaitingRoomParticipant(matchId: string, participantId: string): Promise<{ readonly restored: boolean }> {
+    return this.request(`/api/matches/${encodeURIComponent(matchId)}/participants/${encodeURIComponent(participantId)}/restore`, { method: 'POST' }, true);
   }
 
   createHostSession<T = unknown>(matchId: string): Promise<T> {
@@ -260,6 +283,65 @@ export class NimbusApiClient {
 
   rosterStatus(matchId: string): Promise<MatchRosterStatusResponse> {
     return this.request(`/api/matches/${encodeURIComponent(matchId)}/roster-status`, {}, true);
+  }
+
+
+  listStudents(
+    params:
+      | string
+      | {
+          readonly q?: string;
+          readonly branch?: string;
+          readonly section?: string;
+          readonly status?: 'all' | 'active' | 'inactive';
+        } = '',
+  ): Promise<StudentSearchResponse> {
+    const search = new URLSearchParams();
+    if (typeof params === 'string') {
+      search.set('q', params);
+    } else {
+      if (params.q) search.set('q', params.q);
+      if (params.branch) search.set('branch', params.branch);
+      if (params.section) search.set('section', params.section);
+      if (params.status && params.status !== 'all') search.set('status', params.status);
+    }
+    return this.request(`/api/admin/students?${search.toString()}`, {}, true);
+  }
+
+  updateStudentDetails(
+    studentId: string,
+    input: { readonly fullName: string; readonly rollNumber?: string; readonly branch?: string; readonly section?: string },
+  ): Promise<{ readonly student: StudentRegistryRecord }> {
+    return this.request(`/api/admin/students/${encodeURIComponent(studentId)}`, {
+      method: 'PUT', body: JSON.stringify(input),
+    }, true);
+  }
+
+  setStudentStatus(
+    studentId: string,
+    isActive: boolean,
+  ): Promise<{ readonly student: StudentRegistryRecord }> {
+    return this.request(
+      `/api/admin/students/${encodeURIComponent(studentId)}`,
+      {
+        method: 'PATCH',
+        body: JSON.stringify({ isActive }),
+      },
+      true,
+    );
+  }
+
+  importStudents(entries: readonly {
+    readonly studentId: string; readonly fullName: string; readonly rollNumber?: string;
+    readonly branch?: string; readonly section?: string;
+  }[]): Promise<{ readonly result: {
+    readonly totalRows: number; readonly insertedRows: number;
+    readonly updatedRows: number; readonly skippedRows: number;
+  } }> {
+    return this.request('/api/admin/students', {
+      method: 'POST',
+      body: JSON.stringify({ entries }),
+    }, true);
   }
 
   listQuestionPacks(): Promise<{ readonly packs: LocalQuestionPack[] }> {

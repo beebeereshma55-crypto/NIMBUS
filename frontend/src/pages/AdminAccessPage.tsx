@@ -17,20 +17,19 @@ import {
   PlayCircle,
   Plus,
   RefreshCw,
-  Search,
   ShieldAlert,
   ShieldCheck,
-  Sliders,
   Swords,
+  Trash2,
   Trophy,
-  Unlock,
-  Upload,
-  UserX,
   Users,
 } from 'lucide-react';
-import { useCallback, useEffect, useMemo, useRef, useState, type ChangeEvent, type FormEvent } from 'react';
+import { useCallback, useEffect, useMemo, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
+import { MatchCreationWizard } from '../components/admin/MatchCreationWizard';
+import { ParticipantManagementPanel } from '../components/admin/ParticipantManagementPanel';
 import { QuestionBankWorkspace } from '../components/admin/QuestionBankWorkspace';
+import { StudentRegistryWorkspace } from '../components/admin/StudentRegistryWorkspace';
 import { LeaderboardTable } from '../components/arena/LeaderboardTable';
 import { QrCodeCard } from '../components/arena/QrCodeCard';
 import { TugOfWarRope3D } from '../components/arena/TugOfWarRope3D';
@@ -40,17 +39,14 @@ import { ConnectionStatus, type ConnectionHealthState } from '../components/ui/C
 import { Input } from '../components/ui/Input';
 import { StatusBadge } from '../components/ui/StatusBadge';
 import type {
+  AdminMatchResultsResponse,
   ArchiveOutboxRecord,
   CoordinatorMatchSummary,
+  CreateMatchRequest,
   EngineSnapshotView,
-  GameMode,
-  GameType,
   HostCommandName,
   LocalQuestionPack,
-  MatchQuestionInput,
   MatchRosterStatusResponse,
-  ResultRevealPolicy,
-  ScoringProfile,
 } from '../contracts/api';
 import type {
   LeaderboardEntry,
@@ -67,32 +63,25 @@ import {
 } from '../lib/admin-session';
 import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import {
-  buildCreateMatchPayload,
   buildJoinLink,
   classifyAdminMatchResultsState,
+  formatDurationMs,
   formatMatchStatus,
   formatRevealPolicy,
-  formatScoringProfile,
   getAvailableHostCommands,
   type HostControlDefinition,
-  type TugQuestionDistributionMode,
 } from '../lib/match-rules';
 import {
-  STARTER_QUESTIONS,
   readStoredQuestionPacks,
   writeStoredQuestionPacks,
 } from '../lib/question-packs-store';
-import {
-  stageStudentRosterImport,
-  type StagedRosterImportResult,
-} from '../lib/roster';
 import type {
   FatalWsAuthError,
   RealtimeCredential,
   RealtimeStatus,
 } from '../lib/realtime-client';
 
-type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'archive' | 'security';
+type AdminTab = 'overview' | 'create' | 'live' | 'questions' | 'students' | 'archive' | 'security';
 
 interface MatchDetails {
   readonly registry: CoordinatorMatchSummary;
@@ -169,43 +158,20 @@ export function AdminAccessPage() {
   );
   const [loadingArchive, setLoadingArchive] = useState(false);
 
-  // Local Question Packs
+  // Local Question Packs & Wizard initial pack selection
   const [packs, setPacks] = useState<LocalQuestionPack[]>(() => readStoredQuestionPacks());
-
-  // Create Match form state
-  const [selectedPackId, setSelectedPackId] = useState<string>('starter');
-  const [showRawJson, setShowRawJson] = useState(false);
-  const [customJsonText, setCustomJsonText] = useState(() =>
-    JSON.stringify(STARTER_QUESTIONS, null, 2),
-  );
-  const [matchTitle, setMatchTitle] = useState('NIMBUS Buildathon 2.0 Live Round');
-  const [gameType, setGameType] = useState<GameType>('LIVE_QUIZ');
-  const [mode, setMode] = useState<GameMode>('COMPETITION');
-  const [showCustomModeWarning, setShowCustomModeWarning] = useState(false);
-  const [officialTimeLimitSec, setOfficialTimeLimitSec] = useState<60 | 120>(60);
-  const [questionDistributionMode, setQuestionDistributionMode] =
-    useState<TugQuestionDistributionMode>('SHARED_SET');
-  const [scoringProfile, setScoringProfile] = useState<ScoringProfile>('ACCURACY_ONLY');
-  const [resultRevealPolicy, setResultRevealPolicy] =
-    useState<ResultRevealPolicy>('AFTER_ADMIN_PUBLISH');
-  const [maxParticipants, setMaxParticipants] = useState<number>(500);
-  const [negativeMarkingPoints, setNegativeMarkingPoints] = useState<number>(0);
-  const [allowAnswerChange, setAllowAnswerChange] = useState<boolean>(false);
-  const [allowCustomNavigation, setAllowCustomNavigation] = useState<boolean>(false);
-  const [wholeQuizTimerSec, setWholeQuizTimerSec] = useState<string>('');
-  const [requireRosterVerification, setRequireRosterVerification] = useState(false);
-  const [stagedRoster, setStagedRoster] = useState<StagedRosterImportResult | null>(null);
-  const [rosterUploadError, setRosterUploadError] = useState('');
-  const rosterFileRef = useRef<HTMLInputElement>(null);
+  const [wizardInitialPackId, setWizardInitialPackId] = useState<string>('');
 
   // Live Match state
   const [hostCredential, setHostCredential] = useState<RealtimeCredential | null>(null);
   const [participants, setParticipants] = useState<PublicParticipant[]>([]);
+  const [participantRefreshTick, setParticipantRefreshTick] = useState<number>(0);
   const [leaderboard, setLeaderboard] = useState<LeaderboardEntry[]>([]);
+  const [resultQuestions, setResultQuestions] = useState<AdminMatchResultsResponse['questions']>([]);
   const [liveQuestion, setLiveQuestion] = useState<PublicQuestion | null>(null);
   const [liveDeadlineMs, setLiveDeadlineMs] = useState<number | null>(null);
-  const [participantFilter, setParticipantFilter] = useState('');
   const [pendingConfirm, setPendingConfirm] = useState<HostControlDefinition | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<CoordinatorMatchSummary | null>(null);
   const [jumpQuestionIdx, setJumpQuestionIdx] = useState<number>(0);
   const [interruptReason, setInterruptReason] = useState('Network or stage interruption');
   const [lobbyOpenedAtMs, setLobbyOpenedAtMs] = useState<number | null>(null);
@@ -314,12 +280,14 @@ export function AdminAccessPage() {
     switch (message.type) {
       case 'lobby.snapshot':
         setParticipants(message.participants);
+        setParticipantRefreshTick((n) => n + 1);
         break;
       case 'player.joined':
         setParticipants((current) => [
           ...current.filter((p) => p.participantId !== message.participant.participantId),
           message.participant,
         ]);
+        setParticipantRefreshTick((n) => n + 1);
         break;
       case 'player.disconnected':
         setParticipants((current) =>
@@ -327,9 +295,11 @@ export function AdminAccessPage() {
             p.participantId === message.participantId ? { ...p, connected: false } : p,
           ),
         );
+        setParticipantRefreshTick((n) => n + 1);
         break;
       case 'leaderboard.updated':
         setLeaderboard(message.entries);
+        setParticipantRefreshTick((n) => n + 1);
         if (message.tugState) {
           setSelectedMatch((current) =>
             current ? { ...current, engine: { ...current.engine, tugState: message.tugState } } : current,
@@ -442,6 +412,7 @@ export function AdminAccessPage() {
         setSelectedMatch(details);
         setParticipants([]);
         setLeaderboard([]);
+        setResultQuestions([]);
         setLiveQuestion(null);
         setLiveDeadlineMs(details.engine.activeRound?.deadlineAtMs ?? null);
         setActiveTab(targetTab);
@@ -452,6 +423,7 @@ export function AdminAccessPage() {
           try {
             const results = await client.matchResults(matchId);
             setLeaderboard([...results.leaderboard]);
+            setResultQuestions(results.questions ?? []);
             setArchiveOutbox(results.outbox ?? null);
             setSelectedMatch((cur) => (cur ? { ...cur, engine: results.engine } : cur));
           } catch {
@@ -672,100 +644,43 @@ export function AdminAccessPage() {
     }
   }
 
-  async function handleRosterFileChange(event: ChangeEvent<HTMLInputElement>): Promise<void> {
-    const file = event.target.files?.[0];
-    event.target.value = '';
-    if (!file) return;
-    setRosterUploadError('');
-    setStagedRoster(null);
-    try {
-      const lower = file.name.toLowerCase();
-      const staged = lower.endsWith('.xlsx')
-        ? await stageStudentRosterImport({
-            fileName: file.name,
-            arrayBuffer: await file.arrayBuffer(),
-          })
-        : await stageStudentRosterImport({
-            fileName: file.name,
-            textContent: await file.text(),
-          });
-      if (staged.validEntries.length === 0) {
-        setRosterUploadError('No valid authorized student records found in the selected roster file.');
-        return;
-      }
-      setStagedRoster(staged);
-      setRequireRosterVerification(true);
-    } catch (err) {
-      setRosterUploadError(err instanceof Error ? err.message : 'Unable to parse roster file.');
-    }
-  }
-
-  function handleGameTypeChange(nextType: GameType): void {
-    setGameType(nextType);
-    if (nextType === 'LIVE_QUIZ') {
-      setQuestionDistributionMode('SHARED_SET');
-    }
-    if (mode === 'COMPETITION') {
-      setMaxParticipants(nextType === 'TUG_OF_WAR' ? 10 : 500);
-    }
-  }
-
-  function resolveSelectedQuestions(): MatchQuestionInput[] {
-    if (showRawJson) {
-      const parsed = JSON.parse(customJsonText);
-      if (!Array.isArray(parsed)) throw new Error('Questions JSON must be an array.');
-      return parsed as MatchQuestionInput[];
-    }
-    if (selectedPackId === 'starter') {
-      return STARTER_QUESTIONS.map((q) => ({ ...q, options: q.options.map((o) => ({ ...o })) }));
-    }
-    const pack = packs.find((p) => p.packId === selectedPackId);
-    if (!pack) {
-      throw new Error('Selected question pack was not found. Pick a pack or starter questions.');
-    }
-    return pack.questions.map((q) => ({ ...q, options: q.options.map((o) => ({ ...o })) }));
-  }
-
-  async function handleCreateMatch(e: FormEvent<HTMLFormElement>): Promise<void> {
-    e.preventDefault();
+  async function handleWizardCreateMatch(payload: CreateMatchRequest): Promise<void> {
     if (!api) return;
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      const questions = resolveSelectedQuestions();
-      const payload = buildCreateMatchPayload({
-        requestId: makeSafeId(),
-        title: matchTitle,
-        gameType,
-        mode,
-        resultRevealPolicy,
-        officialTimeLimitSec,
-        maxParticipants,
-        questionDistributionMode: gameType === 'TUG_OF_WAR' ? questionDistributionMode : undefined,
-        requireRosterVerification:
-          requireRosterVerification && Boolean(stagedRoster?.validEntries.length),
-        authorizedRoster:
-          requireRosterVerification && stagedRoster ? stagedRoster.validEntries : undefined,
-        questions,
-        customOptions:
-          mode === 'CUSTOM'
-            ? {
-                scoringProfile,
-                negativeMarkingPoints,
-                allowAnswerChange,
-                allowCustomNavigation,
-                wholeQuizTimerSec: wholeQuizTimerSec.trim() ? Number(wholeQuizTimerSec) : null,
-              }
-            : undefined,
-      });
-
       const created = (await api.createMatch(payload)) as CreatedMatchResponse;
       await refreshMatches(api);
       await openMatch(created.match.matchId, 'live', api);
-      setNotice('Match created. Open the waiting room when ready for students to scan and join.');
+      setNotice('Competition created. Open the waiting room when ready for students to join.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not create competition.');
+      throw err;
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleConfirmDeleteMatch(): Promise<void> {
+    if (!api || !deleteTarget) return;
+    setBusy(true);
+    setError('');
+    setNotice('');
+    try {
+      await api.deleteMatch(deleteTarget.matchId);
+      if (selectedMatch?.engine.matchId === deleteTarget.matchId) {
+        setSelectedMatch(null);
+        setLeaderboard([]);
+        setResultQuestions([]);
+        setArchiveOutbox(null);
+        setHostCredential(null);
+      }
+      setNotice(`Deleted competition "${deleteTarget.title}" (${deleteTarget.matchId}).`);
+      setDeleteTarget(null);
+      await refreshMatches(api);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not delete competition.');
     } finally {
       setBusy(false);
     }
@@ -817,6 +732,7 @@ export function AdminAccessPage() {
           try {
             const results = await api.matchResults(targetMatchId);
             setLeaderboard([...results.leaderboard]);
+            setResultQuestions(results.questions ?? []);
             setArchiveOutbox(results.outbox ?? null);
             setSelectedMatch((cur) => (cur ? { ...cur, engine: results.engine } : cur));
           } catch {
@@ -834,21 +750,25 @@ export function AdminAccessPage() {
     }
   }
 
-  async function handleRevokeParticipant(participant: PublicParticipant): Promise<void> {
+  async function handleRevokeParticipantById(
+    participantId: string,
+    displayName: string,
+  ): Promise<void> {
     if (!api || !selectedMatch) return;
     setBusy(true);
     setError('');
     try {
       const res = await api.revokeSession(selectedMatch.engine.matchId, {
-        participantId: participant.participantId,
+        participantId,
       });
       setParticipants((current) =>
         current.map((p) =>
-          p.participantId === participant.participantId ? { ...p, connected: false } : p,
+          p.participantId === participantId ? { ...p, connected: false } : p,
         ),
       );
+      setParticipantRefreshTick((n) => n + 1);
       setNotice(
-        `Revoked ${res.revokedCount} active session${res.revokedCount === 1 ? '' : 's'} for ${participant.displayName}.`,
+        `Revoked ${res.revokedCount} active session${res.revokedCount === 1 ? '' : 's'} for ${displayName}.`,
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to revoke session.');
@@ -870,16 +790,6 @@ export function AdminAccessPage() {
       selectedMatch.engine.resultsPublished,
     );
   }, [selectedMatch]);
-
-  const filteredParticipants = useMemo(() => {
-    const q = participantFilter.trim().toLowerCase();
-    if (!q) return participants;
-    return participants.filter(
-      (p) =>
-        p.displayName.toLowerCase().includes(q) ||
-        (p.teamId ? `team ${p.teamId}`.includes(q) : false),
-    );
-  }, [participants, participantFilter]);
 
   const joinUrl = useMemo(() => {
     if (!selectedMatch) return '';
@@ -940,17 +850,17 @@ export function AdminAccessPage() {
                   </li>
                   <li className="flex items-center gap-2.5">
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-cyan-300" />
-                    Official Buildathon Competition Mode lock with Custom Mode override
+                    Server-authoritative Live Quiz &amp; Tug of War scoring across 4 profiles
                   </li>
                   <li className="flex items-center gap-2.5">
                     <CheckCircle2 className="h-4 w-4 shrink-0 text-cyan-300" />
-                    Authoritative server timers, session revocation, and archive status
+                    Permanent D1 student registry, session revocation, and DynamoDB archival
                   </li>
                 </ul>
               </div>
 
               <p className="relative mt-8 text-xs text-slate-400">
-                Single-administrator password authentication · RGUKT Ongole Buildathon 2.0
+                Single-administrator password authentication · NIMBUS Arena Console
               </p>
             </div>
 
@@ -1112,6 +1022,7 @@ export function AdminAccessPage() {
               { id: 'create', label: 'Create Match', icon: Plus },
               { id: 'live', label: 'Live Control', icon: PlayCircle },
               { id: 'questions', label: 'Question Bank', icon: BookOpen },
+              { id: 'students', label: 'Students', icon: Users },
               { id: 'archive', label: 'Results & Archive', icon: Archive },
               { id: 'security', label: 'Password & Security', icon: Lock },
             ] as const
@@ -1317,6 +1228,25 @@ export function AdminAccessPage() {
                               >
                                 {m.status === 'COMPLETED' ? 'Results' : 'Manage'}
                               </Button>
+                              {['COMPLETED', 'CANCELLED'].includes(m.status) ? (
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  title="Delete completed or cancelled competition"
+                                  onClick={() => setDeleteTarget(m)}
+                                  leftIcon={<Trash2 className="h-3.5 w-3.5 text-rose-300" />}
+                                >
+                                  Delete
+                                </Button>
+                              ) : (
+                                <span
+                                  title="End or cancel this active match before deleting"
+                                  className="inline-flex cursor-not-allowed items-center gap-1 rounded-lg px-2 py-1 text-[11px] text-slate-500"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                  Active
+                                </span>
+                              )}
                             </div>
                           </td>
                         </tr>
@@ -1329,586 +1259,67 @@ export function AdminAccessPage() {
           </div>
         )}
 
-        {/* TAB 2: CREATE MATCH */}
-        {activeTab === 'create' && (
-          <form
-            onSubmit={(e) => void handleCreateMatch(e)}
-            className="grid gap-6 lg:grid-cols-[1.15fr_0.85fr]"
+        {/* SAFE MATCH DELETION CONFIRMATION MODAL */}
+        {deleteTarget && (
+          <div
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="delete-match-title"
+            className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4 backdrop-blur-sm"
           >
-            {/* Left: Match Setup & Rules */}
-            <section className="surface-panel space-y-6 rounded-3xl p-6">
-              <div>
-                <h2 className="font-display text-xl font-bold text-white">
-                  Configure Competition
-                </h2>
-                <p className="mt-1 text-xs text-slate-400">
-                  Official Buildathon PDF rules are enforced automatically in Competition Mode.
-                </p>
-              </div>
-
-              <Input
-                label="Competition title"
-                value={matchTitle}
-                onChange={(e) => setMatchTitle(e.target.value)}
-                required
-                maxLength={160}
-                placeholder="e.g. NIMBUS Buildathon 2.0 Grand Finals"
-              />
-
-              {/* Game Type Selector */}
-              <div>
-                <label className="mb-2 block text-xs font-semibold text-slate-300">
-                  Competition Format
-                </label>
-                <div className="grid gap-3 sm:grid-cols-2">
-                  {(
-                    [
-                      {
-                        type: 'LIVE_QUIZ',
-                        title: 'Live Quiz Arena',
-                        desc: 'Up to 500 individual students · synchronized questions · 500 base pts + speed bonus',
-                      },
-                      {
-                        type: 'TUG_OF_WAR',
-                        title: 'Tug of War',
-                        desc: '2 teams · 1–5 players per team · independent shuffled question flow · live rope',
-                      },
-                    ] as const
-                  ).map((item) => {
-                    const selected = gameType === item.type;
-                    return (
-                      <button
-                        key={item.type}
-                        type="button"
-                        onClick={() => handleGameTypeChange(item.type)}
-                        className={[
-                          'rounded-2xl border p-4 text-left transition-colors',
-                          selected
-                            ? 'border-cyan-400/60 bg-cyan-500/12 text-white'
-                            : 'border-slate-800 bg-slate-900/40 text-slate-300 hover:border-slate-700',
-                        ].join(' ')}
-                      >
-                        <p className="font-display text-base font-bold">{item.title}</p>
-                        <p className="mt-1 text-xs leading-relaxed text-slate-400">{item.desc}</p>
-                      </button>
-                    );
-                  })}
+            <div className="w-full max-w-md rounded-3xl border border-rose-500/40 bg-[#0b1224] p-6 shadow-2xl">
+              <div className="flex items-start gap-3">
+                <div className="grid h-10 w-10 shrink-0 place-items-center rounded-2xl border border-rose-500/35 bg-rose-500/15 text-rose-300">
+                  <Trash2 className="h-5 w-5" />
                 </div>
-              </div>
-
-              {/* Tug of War Question Distribution Mode */}
-              {gameType === 'TUG_OF_WAR' && (
                 <div>
-                  <label className="mb-2 block text-xs font-semibold text-slate-300">
-                    Question Distribution Mode
-                  </label>
-                  <div className="grid gap-3 sm:grid-cols-2">
-                    <button
-                      type="button"
-                      onClick={() => setQuestionDistributionMode('SHARED_SET')}
-                      className={[
-                        'rounded-2xl border p-4 text-left transition-colors',
-                        questionDistributionMode === 'SHARED_SET'
-                          ? 'border-cyan-400/60 bg-cyan-500/12 text-white'
-                          : 'border-slate-800 bg-slate-900/40 text-slate-300 hover:border-slate-700',
-                      ].join(' ')}
-                    >
-                      <p className="font-display text-sm font-bold">
-                        Shared Question Set · Official PDF
-                      </p>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                        Every player answers every question in an independently shuffled order.
-                      </p>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setQuestionDistributionMode('UNIQUE_PER_PLAYER');
-                        setMode('CUSTOM');
-                        setShowCustomModeWarning(false);
-                      }}
-                      className={[
-                        'rounded-2xl border p-4 text-left transition-colors',
-                        questionDistributionMode === 'UNIQUE_PER_PLAYER'
-                          ? 'border-amber-400/60 bg-amber-500/12 text-white'
-                          : 'border-slate-800 bg-slate-900/40 text-slate-300 hover:border-slate-700',
-                      ].join(' ')}
-                    >
-                      <p className="font-display text-sm font-bold">
-                        Unique Allocation · Custom Mode
-                      </p>
-                      <p className="mt-1 text-xs leading-relaxed text-slate-400">
-                        Shares the same question pool across both teams with mirrored per-slot
-                        allocation and rotating remainder balance across matches.
-                      </p>
-                    </button>
-                  </div>
+                  <h3 id="delete-match-title" className="font-display text-lg font-bold text-white">
+                    Delete Competition?
+                  </h3>
+                  <p className="mt-1 text-xs leading-relaxed text-slate-300">
+                    This permanently deletes live room data and removes{' '}
+                    <strong className="text-white">{deleteTarget.title}</strong> (
+                    <code className="font-mono text-cyan-200">{deleteTarget.matchId}</code>) from
+                    the competition list. Completed DynamoDB archives remain untouched.
+                  </p>
                 </div>
-              )}
-
-              {/* Competition Mode Rule Lock vs Custom Mode */}
-              <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-5">
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    {mode === 'COMPETITION' ? (
-                      <Lock className="h-4 w-4 text-cyan-300" />
-                    ) : (
-                      <Unlock className="h-4 w-4 text-amber-300" />
-                    )}
-                    <div>
-                      <p className="font-display text-sm font-bold text-white">
-                        {mode === 'COMPETITION'
-                          ? 'Competition Mode (Official Buildathon Rules Locked)'
-                          : 'Custom Mode (Modified Rules Active)'}
-                      </p>
-                      <p className="text-xs text-slate-400">
-                        {mode === 'COMPETITION'
-                          ? 'Official rules cannot be silently altered.'
-                          : 'Non-standard scoring or navigation overrides are enabled.'}
-                      </p>
-                    </div>
-                  </div>
-
-                  {mode === 'COMPETITION' ? (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      leftIcon={<Sliders className="h-3.5 w-3.5" />}
-                      onClick={() => setShowCustomModeWarning((v) => !v)}
-                    >
-                      Edit Official Rules
-                    </Button>
-                  ) : (
-                    <Button
-                      type="button"
-                      size="sm"
-                      variant="secondary"
-                      leftIcon={<Lock className="h-3.5 w-3.5" />}
-                      onClick={() => {
-                        setMode('COMPETITION');
-                        setShowCustomModeWarning(false);
-                        setQuestionDistributionMode('SHARED_SET');
-                        setMaxParticipants(gameType === 'TUG_OF_WAR' ? 10 : 500);
-                      }}
-                    >
-                      Restore Official Rules
-                    </Button>
-                  )}
-                </div>
-
-                {/* Official Mode Locked Parameters */}
-                {mode === 'COMPETITION' && (
-                  <div className="mt-4 space-y-4 border-t border-slate-800/80 pt-4">
-                    {gameType === 'LIVE_QUIZ' ? (
-                      <div>
-                        <label className="mb-2 block text-xs font-medium text-slate-300">
-                          Official Question Timer (Buildathon Spec)
-                        </label>
-                        <div className="grid grid-cols-2 gap-2.5">
-                          {([60, 120] as const).map((sec) => (
-                            <button
-                              key={sec}
-                              type="button"
-                              onClick={() => setOfficialTimeLimitSec(sec)}
-                              className={[
-                                'rounded-xl border px-4 py-2.5 font-mono text-sm font-bold tabular-nums transition-colors',
-                                officialTimeLimitSec === sec
-                                  ? 'border-cyan-400/60 bg-cyan-500/15 text-cyan-100'
-                                  : 'border-slate-800 bg-slate-900/50 text-slate-400 hover:border-slate-700',
-                              ].join(' ')}
-                            >
-                              {sec} seconds
-                            </button>
-                          ))}
-                        </div>
-                      </div>
-                    ) : (
-                      <p className="text-xs leading-relaxed text-slate-300">
-                        Two teams (1–5 players each, max 10). Every player receives all questions in
-                        an independently shuffled order. Correct answers add team points and pull
-                        the rope; ties break on lower aggregate answer time.
-                      </p>
-                    )}
-
-                    {showCustomModeWarning && (
-                      <div className="rounded-2xl border border-amber-400/40 bg-amber-500/10 p-4">
-                        <div className="flex items-start gap-2.5">
-                          <ShieldAlert className="mt-0.5 h-4 w-4 shrink-0 text-amber-300" />
-                          <div className="space-y-3 text-xs text-amber-100">
-                            <p className="font-semibold text-amber-200">
-                              Switch to Custom Mode to modify official rules?
-                            </p>
-                            <p className="leading-relaxed text-amber-100/90">
-                              Official Competition Mode enforces the NIMBUS Buildathon PDF rules
-                              (no negative marking, official 60/120s timer, locked navigation).
-                              Switching to Custom Mode records this match as Custom in the server
-                              audit log and archive.
-                            </p>
-                            <div className="flex flex-wrap gap-2">
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="amber"
-                                onClick={() => {
-                                  setMode('CUSTOM');
-                                  setShowCustomModeWarning(false);
-                                }}
-                              >
-                                Confirm Switch to Custom Mode
-                              </Button>
-                              <Button
-                                type="button"
-                                size="sm"
-                                variant="ghost"
-                                onClick={() => setShowCustomModeWarning(false)}
-                              >
-                                Keep Official Mode
-                              </Button>
-                            </div>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
-
-                {/* Custom Mode Controls */}
-                {mode === 'CUSTOM' && (
-                  <div className="mt-4 space-y-4 border-t border-slate-800/80 pt-4">
-                    {gameType === 'TUG_OF_WAR' ? (
-                      <div className="space-y-4">
-                        <div className="rounded-2xl border border-amber-400/30 bg-amber-500/8 p-4 text-xs leading-relaxed text-amber-100">
-                          <p className="font-semibold text-amber-200">
-                            Tug of War Custom Mode Scope
-                          </p>
-                          <p className="mt-1.5 text-amber-100/90">
-                            Per-question timers and base points come from your Question Set. Team
-                            limits remain 1–5 players per team (max 10). Select Shared Set or Unique
-                            Allocation above and choose your scoring profile below.
-                          </p>
-                        </div>
-                        <div className="grid gap-4 sm:grid-cols-2">
-                          <div>
-                            <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                              Scoring Profile
-                            </label>
-                            <select
-                              value={scoringProfile === 'ACCURACY_NEGATIVE' ? 'ACCURACY_NEGATIVE' : 'ACCURACY_ONLY'}
-                              onChange={(e) => setScoringProfile(e.target.value as ScoringProfile)}
-                              className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2 text-xs text-white outline-none focus:border-cyan-400"
-                            >
-                              <option value="ACCURACY_ONLY">Accuracy Only (Question base points)</option>
-                              <option value="ACCURACY_NEGATIVE">Accuracy + Negative Marking</option>
-                            </select>
-                          </div>
-                          {scoringProfile === 'ACCURACY_NEGATIVE' && (
-                            <Input
-                              label="Negative marking (points)"
-                              type="number"
-                              min={0}
-                              max={1000}
-                              step={0.5}
-                              value={negativeMarkingPoints}
-                              onChange={(e) =>
-                                setNegativeMarkingPoints(Math.max(0, Number(e.target.value) || 0))
-                              }
-                            />
-                          )}
-                        </div>
-                      </div>
-                    ) : (
-                      <div className="space-y-4">
-                        <div>
-                          <label className="mb-1.5 block text-xs font-medium text-slate-300">
-                            Scoring Profile
-                          </label>
-                          <select
-                            value={scoringProfile}
-                            onChange={(e) => setScoringProfile(e.target.value as ScoringProfile)}
-                            className="w-full rounded-xl border border-slate-700/80 bg-slate-950/90 px-3 py-2.5 text-xs text-white outline-none focus:border-cyan-400"
-                          >
-                            {(
-                              [
-                                'ACCURACY_ONLY',
-                                'ACCURACY_PLUS_SPEED',
-                                'OFFICIAL_PDF',
-                                'ACCURACY_NEGATIVE',
-                              ] as const
-                            ).map((profile) => (
-                              <option key={profile} value={profile}>
-                                {formatScoringProfile(profile)}
-                              </option>
-                            ))}
-                          </select>
-                        </div>
-
-                        <div className="grid gap-4 sm:grid-cols-2">
-                          {scoringProfile === 'ACCURACY_NEGATIVE' && (
-                            <Input
-                              label="Negative marking (points)"
-                              type="number"
-                              min={0}
-                              max={1000}
-                              step={0.5}
-                              value={negativeMarkingPoints}
-                              onChange={(e) =>
-                                setNegativeMarkingPoints(Math.max(0, Number(e.target.value) || 0))
-                              }
-                            />
-                          )}
-                          <Input
-                            label="Max participants"
-                            type="number"
-                            min={1}
-                            max={2000}
-                            value={maxParticipants}
-                            onChange={(e) =>
-                              setMaxParticipants(Math.max(1, Number(e.target.value) || 10))
-                            }
-                          />
-                          <Input
-                            label="Whole-quiz timer (sec, optional)"
-                            type="number"
-                            min={10}
-                            max={14400}
-                            placeholder="Leave blank for per-question timers"
-                            value={wholeQuizTimerSec}
-                            onChange={(e) => setWholeQuizTimerSec(e.target.value)}
-                          />
-                          <div className="flex flex-col justify-center gap-2.5 pt-2">
-                            <label className="flex items-center gap-2 text-xs text-slate-200">
-                              <input
-                                type="checkbox"
-                                checked={allowAnswerChange}
-                                onChange={(e) => setAllowAnswerChange(e.target.checked)}
-                                className="h-4 w-4 accent-amber-400"
-                              />
-                              Allow changing submitted answers
-                            </label>
-                            <label className="flex items-center gap-2 text-xs text-slate-200">
-                              <input
-                                type="checkbox"
-                                checked={allowCustomNavigation}
-                                onChange={(e) => setAllowCustomNavigation(e.target.checked)}
-                                className="h-4 w-4 accent-amber-400"
-                              />
-                              Allow custom question navigation
-                            </label>
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                  </div>
-                )}
               </div>
-
-              {/* Result Reveal Policy */}
-              <div>
-                <label className="mb-1.5 block text-xs font-semibold text-slate-300">
-                  Result Reveal Policy
-                </label>
-                <select
-                  value={resultRevealPolicy}
-                  onChange={(e) => setResultRevealPolicy(e.target.value as ResultRevealPolicy)}
-                  className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] px-3.5 py-2.5 text-sm text-white outline-none focus:border-cyan-400"
+              <div className="mt-5 flex items-center justify-end gap-2">
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="secondary"
+                  disabled={busy}
+                  onClick={() => setDeleteTarget(null)}
                 >
-                  {(
-                    [
-                      'AFTER_ADMIN_PUBLISH',
-                      'AFTER_MATCH_END',
-                      'SCORE_ONLY',
-                      'IMMEDIATE',
-                      'WINNERS_ONLY',
-                    ] as const
-                  ).map((policy) => (
-                    <option key={policy} value={policy}>
-                      {formatRevealPolicy(policy)}
-                    </option>
-                  ))}
-                </select>
-                {gameType === 'TUG_OF_WAR' && resultRevealPolicy !== 'IMMEDIATE' && (
-                  <p className="mt-2 rounded-xl border border-cyan-400/25 bg-cyan-500/8 px-3.5 py-2.5 text-xs leading-relaxed text-cyan-100">
-                    Host Console &amp; Projector Stage always display the live 3D rope. Under{' '}
-                    <strong>{formatRevealPolicy(resultRevealPolicy)}</strong>, the Worker withholds
-                    live rope and team-score updates from student devices until results are
-                    revealed. Choose <strong>Immediate reveal</strong> if students should also watch
-                    live rope movement on their phones.
-                  </p>
-                )}
-              </div>
-            </section>
-
-            {/* Right: Question Source Selection & Launch */}
-            <section className="surface-panel flex flex-col justify-between space-y-5 rounded-3xl p-6">
-              <div className="space-y-4">
-                <div className="flex items-center justify-between gap-2">
-                  <div>
-                    <h3 className="font-display text-lg font-bold text-white">Question Set</h3>
-                    <p className="text-xs text-slate-400">
-                      Snapshotted immutably into the GameRoom Durable Object
-                    </p>
-                  </div>
-                  <button
-                    type="button"
-                    onClick={() => setShowRawJson((v) => !v)}
-                    className="text-xs font-semibold text-cyan-300 hover:text-cyan-200"
-                  >
-                    {showRawJson ? 'Pick Saved Pack' : 'Edit Raw JSON'}
-                  </button>
-                </div>
-
-                {!showRawJson ? (
-                  <div className="space-y-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setSelectedPackId('starter')}
-                      className={[
-                        'w-full rounded-2xl border p-4 text-left transition-colors',
-                        selectedPackId === 'starter'
-                          ? 'border-cyan-400/60 bg-cyan-500/12'
-                          : 'border-slate-800 bg-slate-900/40 hover:border-slate-700',
-                      ].join(' ')}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="font-semibold text-sm text-white">
-                          Built-in Starter Questions
-                        </span>
-                        <span className="font-mono text-xs text-cyan-200 tabular-nums">
-                          {STARTER_QUESTIONS.length} Qs
-                        </span>
-                      </div>
-                      <p className="mt-1 text-xs text-slate-400">
-                        4 validated engineering questions ready for instant dry-run testing
-                      </p>
-                    </button>
-
-                    {packs.map((pack) => (
-                      <button
-                        key={pack.packId}
-                        type="button"
-                        onClick={() => setSelectedPackId(pack.packId)}
-                        className={[
-                          'w-full rounded-2xl border p-4 text-left transition-colors',
-                          selectedPackId === pack.packId
-                            ? 'border-cyan-400/60 bg-cyan-500/12'
-                            : 'border-slate-800 bg-slate-900/40 hover:border-slate-700',
-                        ].join(' ')}
-                      >
-                        <div className="flex items-center justify-between gap-2">
-                          <span className="truncate font-semibold text-sm text-white">
-                            {pack.title}
-                          </span>
-                          <span className="shrink-0 font-mono text-xs text-cyan-200 tabular-nums">
-                            {pack.questions.length} Qs
-                          </span>
-                        </div>
-                        <p className="mt-1 text-xs text-slate-400">{pack.topic}</p>
-                      </button>
-                    ))}
-
-                    <Button
-                      type="button"
-                      variant="ghost"
-                      size="sm"
-                      onClick={() => setActiveTab('questions')}
-                      leftIcon={<BookOpen className="h-3.5 w-3.5" />}
-                    >
-                      Author or import more packs in Question Bank →
-                    </Button>
-                  </div>
-                ) : (
-                  <div>
-                    <textarea
-                      value={customJsonText}
-                      onChange={(e) => setCustomJsonText(e.target.value)}
-                      rows={12}
-                      spellCheck={false}
-                      className="w-full rounded-2xl border border-slate-700/80 bg-[#060a15] p-3.5 font-mono text-xs leading-5 text-slate-200 outline-none focus:border-cyan-400"
-                    />
-                  </div>
-                )}
-              </div>
-
-              {/* Authorized Student Roster Verification (Optional — CSE / AIML XLSX, CSV, JSON) */}
-              <div className="rounded-2xl border border-slate-800 bg-[#080d1d] p-4 space-y-3">
-                <input
-                  ref={rosterFileRef}
-                  type="file"
-                  accept=".xlsx,.csv,.json,application/json,text/csv,application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-                  className="hidden"
-                  onChange={(e) => void handleRosterFileChange(e)}
-                />
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <label className="flex items-center gap-2 text-xs font-semibold text-white">
-                    <input
-                      type="checkbox"
-                      checked={requireRosterVerification}
-                      onChange={(e) => setRequireRosterVerification(e.target.checked)}
-                      className="h-4 w-4 accent-cyan-400"
-                    />
-                    Require Authorized Student Roster Verification
-                  </label>
-                  <Button
-                    type="button"
-                    size="sm"
-                    variant="secondary"
-                    onClick={() => rosterFileRef.current?.click()}
-                    leftIcon={<Upload className="h-3.5 w-3.5" />}
-                  >
-                    Upload Roster (.xlsx / .csv)
-                  </Button>
-                </div>
-                <p className="text-[11px] leading-relaxed text-slate-400">
-                  Accepts campus roster spreadsheets (<code className="font-mono text-slate-300">CSE-STUDENTS.xlsx</code>{' '}
-                  or <code className="font-mono text-slate-300">AIML-STUDENTS.xlsx</code>). Strictly
-                  maps <code className="font-mono text-slate-300">IDNO / ID Number</code> as{' '}
-                  <code className="font-mono text-slate-300">studentId</code> and keeps{' '}
-                  <code className="font-mono text-slate-300">RNO / Roll Number</code> separate; roster records remain private inside the Worker.
-                </p>
-                {rosterUploadError && (
-                  <p className="rounded-xl border border-rose-500/35 bg-rose-500/10 px-3 py-2 text-xs text-rose-200">
-                    {rosterUploadError}
-                  </p>
-                )}
-                {stagedRoster && (
-                  <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-emerald-400/30 bg-emerald-500/10 px-3 py-2 text-xs text-emerald-100 tabular-nums">
-                    <span>
-                      Loaded <strong>{stagedRoster.validEntries.length}</strong> authorized students
-                      {stagedRoster.duplicateRows.length > 0
-                        ? ` · ${stagedRoster.duplicateRows.length} duplicates skipped`
-                        : ''}
-                      {stagedRoster.invalidRows.length > 0
-                        ? ` · ${stagedRoster.invalidRows.length} invalid rows rejected`
-                        : ''}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setStagedRoster(null);
-                        setRequireRosterVerification(false);
-                      }}
-                      className="text-[11px] font-semibold text-slate-300 hover:text-white"
-                    >
-                      Clear
-                    </button>
-                  </div>
-                )}
-              </div>
-
-              <div className="space-y-3 border-t border-slate-800/80 pt-5">
-                {activeMatchSummary && (
-                  <p className="rounded-xl border border-amber-400/35 bg-amber-500/10 p-3 text-xs text-amber-100">
-                    Note: Another match ({activeMatchSummary.title}) is currently active. The
-                    coordinator enforces one active competition at a time.
-                  </p>
-                )}
-                <Button type="submit" size="lg" fullWidth loading={busy}>
-                  Create Competition & Open Control
+                  Cancel
+                </Button>
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="danger"
+                  loading={busy}
+                  onClick={() => void handleConfirmDeleteMatch()}
+                  leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+                >
+                  Delete Permanently
                 </Button>
               </div>
-            </section>
-          </form>
+            </div>
+          </div>
+        )}
+
+        {/* TAB 2: CREATE MATCH (3-STEP WIZARD) */}
+        {activeTab === 'create' && (
+          <MatchCreationWizard
+            questionPacks={packs}
+            initialPackId={wizardInitialPackId}
+            activeMatchBlocked={Boolean(activeMatchSummary)}
+            activeMatchTitle={activeMatchSummary?.title ?? null}
+            busy={busy}
+            onOpenQuestionBank={() => setActiveTab('questions')}
+            onCreateMatch={handleWizardCreateMatch}
+          />
         )}
 
         {/* TAB 3: LIVE CONTROL */}
@@ -2298,66 +1709,12 @@ export function AdminAccessPage() {
                     )}
                   </section>
 
-                  <section className="surface-panel rounded-3xl p-6">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2">
-                        <Users className="h-4 w-4 text-cyan-300" />
-                        <h3 className="font-display text-base font-bold text-white">
-                          Participants ({participants.length})
-                        </h3>
-                      </div>
-                      <div className="relative w-full sm:w-56">
-                        <Search className="pointer-events-none absolute top-1/2 left-3 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
-                        <input
-                          type="search"
-                          value={participantFilter}
-                          onChange={(e) => setParticipantFilter(e.target.value)}
-                          placeholder="Search player or team…"
-                          className="w-full rounded-xl border border-slate-700/80 bg-[#080d1d] py-1.5 pr-3 pl-9 text-xs text-white placeholder:text-slate-500 outline-none focus:border-cyan-400"
-                        />
-                      </div>
-                    </div>
-
-                    {filteredParticipants.length === 0 ? (
-                      <p className="mt-5 rounded-2xl border border-dashed border-slate-800 p-8 text-center text-xs text-slate-400">
-                        {participants.length === 0
-                          ? 'Participants appear live as soon as they join with the Match ID or QR code.'
-                          : 'No joined participants match your search.'}
-                      </p>
-                    ) : (
-                      <div className="mt-4 max-h-80 space-y-2 overflow-y-auto pr-1">
-                        {filteredParticipants.map((p) => (
-                          <div
-                            key={p.participantId}
-                            className="flex items-center justify-between gap-3 rounded-2xl border border-slate-800/80 bg-[#080d1d] px-4 py-2.5"
-                          >
-                            <div className="min-w-0">
-                              <p className="truncate text-sm font-semibold text-white">
-                                {p.displayName}
-                              </p>
-                              <p className="text-xs text-slate-400">
-                                {p.teamId ? `Team ${p.teamId}` : 'Individual'} ·{' '}
-                                <span
-                                  className={p.connected ? 'text-emerald-300' : 'text-slate-500'}
-                                >
-                                  {p.connected ? 'Online' : 'Offline'}
-                                </span>
-                              </p>
-                            </div>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              disabled={busy}
-                              onClick={() => void handleRevokeParticipant(p)}
-                              leftIcon={<UserX className="h-3.5 w-3.5 text-rose-300" />}
-                            >
-                              Revoke
-                            </Button>
-                          </div>
-                        ))}
-                      </div>
-                    )}
-                  </section>
+                  <ParticipantManagementPanel
+                    api={api}
+                    matchId={selectedMatch.engine.matchId}
+                    liveRefreshTick={participantRefreshTick}
+                    onRevokeParticipant={handleRevokeParticipantById}
+                  />
                 </div>
 
                 {/* Live Standings */}
@@ -2375,16 +1732,16 @@ export function AdminAccessPage() {
             api={api}
             onPacksChanged={(updated) => setPacks([...updated])}
             onUsePackInMatch={(pack) => {
-              setSelectedPackId(pack.packId);
-              setShowRawJson(false);
-              setMatchTitle(pack.title);
+              setWizardInitialPackId(pack.packId);
               setActiveTab('create');
-              setNotice(`Loaded "${pack.title}" (${pack.questions.length} questions) into Match Creator.`);
+              setNotice(`Loaded "${pack.title}" (${pack.questions.length} questions) into Setup Wizard.`);
             }}
           />
         )}
 
         {/* TAB 5: RESULTS & ARCHIVE */}
+        {activeTab === 'students' && <StudentRegistryWorkspace api={api} />}
+
         {activeTab === 'archive' && (
           <div className="space-y-6">
             <section className="surface-panel rounded-3xl p-6">
@@ -2469,9 +1826,9 @@ export function AdminAccessPage() {
                       </div>
                     </dl>
 
-                    {selectedMatch.engine.status === 'COMPLETED' &&
-                      !selectedMatch.engine.resultsPublished && (
-                        <div className="pt-2">
+                    <div className="flex flex-wrap items-center gap-2 pt-2">
+                      {selectedMatch.engine.status === 'COMPLETED' &&
+                        !selectedMatch.engine.resultsPublished && (
                           <Button
                             variant="primary"
                             size="sm"
@@ -2480,8 +1837,18 @@ export function AdminAccessPage() {
                           >
                             Publish Official Results
                           </Button>
-                        </div>
+                        )}
+                      {['COMPLETED', 'CANCELLED'].includes(selectedMatch.engine.status) && (
+                        <Button
+                          variant="danger"
+                          size="sm"
+                          onClick={() => setDeleteTarget(selectedMatch.registry)}
+                          leftIcon={<Trash2 className="h-3.5 w-3.5" />}
+                        >
+                          Delete Competition
+                        </Button>
                       )}
+                    </div>
                   </div>
 
                   {/* DynamoDB Outbox Telemetry */}
@@ -2696,6 +2063,74 @@ export function AdminAccessPage() {
                 </section>
               );
             })()}
+
+            {/* Question-Level Performance Breakdown */}
+            {selectedMatch && resultQuestions.length > 0 && (
+              <section className="surface-panel rounded-3xl p-6 space-y-4">
+                <div>
+                  <h3 className="font-display text-base font-bold text-white">
+                    Question-Level Performance Breakdown
+                  </h3>
+                  <p className="mt-0.5 text-xs text-slate-400">
+                    Authoritative answer accuracy and average response duration per question.
+                  </p>
+                </div>
+                <div className="overflow-x-auto rounded-2xl border border-slate-800 bg-[#070c1b]">
+                  <table className="w-full min-w-[600px] text-left text-xs">
+                    <thead className="border-b border-slate-800 text-[10px] uppercase tracking-wider text-slate-400">
+                      <tr>
+                        <th className="px-3.5 py-2.5">#</th>
+                        <th className="px-3.5 py-2.5">Prompt</th>
+                        <th className="px-3.5 py-2.5">Answered</th>
+                        <th className="px-3.5 py-2.5">Correct</th>
+                        <th className="px-3.5 py-2.5">Accuracy</th>
+                        <th className="px-3.5 py-2.5">Avg Time</th>
+                      </tr>
+                    </thead>
+                    <tbody className="divide-y divide-slate-800/70 text-slate-200">
+                      {resultQuestions.map((q) => {
+                        const answered = q.answeredCount ?? 0;
+                        const correct = q.correctCount ?? 0;
+                        const pct = answered > 0 ? Math.round((correct / answered) * 100) : 0;
+                        return (
+                          <tr key={q.questionId} className="hover:bg-slate-900/50">
+                            <td className="px-3.5 py-2.5 font-mono text-cyan-300">
+                              Q{q.questionIndex + 1}
+                            </td>
+                            <td className="max-w-md px-3.5 py-2.5">
+                              <p className="line-clamp-2 font-medium text-white">{q.prompt}</p>
+                              {q.topic && (
+                                <span className="text-[10px] text-slate-400">{q.topic}</span>
+                              )}
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono tabular-nums">{answered}</td>
+                            <td className="px-3.5 py-2.5 font-mono text-emerald-300 tabular-nums">
+                              {correct}
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono tabular-nums">
+                              <span
+                                className={
+                                  pct >= 70
+                                    ? 'text-emerald-300'
+                                    : pct >= 40
+                                      ? 'text-amber-300'
+                                      : 'text-rose-300'
+                                }
+                              >
+                                {answered > 0 ? `${pct}%` : '—'}
+                              </span>
+                            </td>
+                            <td className="px-3.5 py-2.5 font-mono text-slate-300 tabular-nums">
+                              {formatDurationMs(q.avgDurationMs)}
+                            </td>
+                          </tr>
+                        );
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              </section>
+            )}
           </div>
         )}
         {/* TAB 6: PASSWORD & SECURITY */}

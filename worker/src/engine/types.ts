@@ -75,7 +75,9 @@ export interface CreateMatchPayload {
     readonly officialTimeLimitSec?: 60 | 120;
     readonly maxParticipants?: number;
     readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+    readonly jumbleQuestions?: boolean;
     readonly requireRosterVerification?: boolean;
+    readonly usePermanentStudentRegistry?: boolean;
     readonly authorizedRoster?: readonly RosterEntryInput[];
     readonly customConfig?: {
       readonly scoringProfile?: ScoringProfile;
@@ -108,6 +110,29 @@ export interface PublicParticipantView {
   readonly wrongCount: number | null;
   readonly unansweredCount: number | null;
   readonly connected: boolean;
+}
+
+export interface AdminParticipantView extends PublicParticipantView {
+  readonly studentId: string;
+  readonly rollNumber: string | null;
+  readonly branch: string | null;
+  readonly section: string | null;
+  readonly ready: boolean;
+  readonly visibilityChangeCount: number;
+  readonly joinedAtMs: number;
+  readonly disconnectedAtMs: number | null;
+  readonly revoked: boolean;
+  readonly removed: boolean;
+}
+
+export interface RejectedJoinAttemptView {
+  readonly attemptId: number;
+  readonly studentId: string;
+  readonly displayName: string;
+  readonly teamId: string | null;
+  readonly reasonCode: string;
+  readonly message: string;
+  readonly attemptedAtMs: number;
 }
 
 export interface PublicQuestionView {
@@ -145,6 +170,10 @@ export interface EngineSnapshotView {
   readonly currentQuestionIndex: number;
   readonly questionCount: number;
   readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
+  readonly jumbleQuestions?: boolean;
+  readonly timerMode?: 'PER_QUESTION' | 'WHOLE_QUIZ';
+  readonly scoringProfile?: ScoringProfile;
+  readonly maxParticipants?: number;
   readonly uniqueAllocationSummary?: {
     readonly teamASlotCounts: readonly number[];
     readonly teamBSlotCounts: readonly number[];
@@ -153,6 +182,7 @@ export interface EngineSnapshotView {
     readonly exactDivisible: boolean;
   };
   readonly rosterVerificationRequired?: boolean;
+  readonly usePermanentStudentRegistry?: boolean;
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;

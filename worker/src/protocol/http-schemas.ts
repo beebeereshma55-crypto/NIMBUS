@@ -1,13 +1,14 @@
 import { z } from 'zod';
 
 export const SafeIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/);
-export const StudentIdSchema = z.string().regex(/^\d{7}$/, 'studentId must be exactly 7 numeric digits');
+export const StudentIdSchema = z.string().trim().toUpperCase().regex(/^(?:\d{7}|[ONSR]\d{6})$/, 'Student ID must be 7 digits or O/N/S/R followed by 6 digits');
 export const RosterStudentIdSchema = z
   .string()
   .trim()
+  .toUpperCase()
   .regex(
-    /^(\d{7}|[A-Za-z]\d{6})$/,
-    'Student ID must be 7 numeric digits or an authorized 7-character campus ID (e.g., O220321)',
+    /^(?:\d{7}|[ONSR]\d{6})$/,
+    'Student ID must be 7 digits or O/N/S/R followed by 6 digits',
   );
 
 export const AuthorizedRosterEntrySchema = z.object({
@@ -150,7 +151,9 @@ export const CreateMatchRequestSchema = z.object({
       officialTimeLimitSec: z.union([z.literal(60), z.literal(120)]).optional(),
       maxParticipants: z.number().int().min(1).max(2_000).optional(),
       questionDistributionMode: z.enum(['SHARED_SET', 'UNIQUE_PER_PLAYER']).optional(),
+      jumbleQuestions: z.boolean().optional(),
       requireRosterVerification: z.boolean().optional(),
+      usePermanentStudentRegistry: z.boolean().optional(),
       authorizedRoster: z.array(AuthorizedRosterEntrySchema).max(1_000).optional(),
       customConfig: z
         .object({
@@ -173,7 +176,7 @@ export const JoinMatchRequestSchema = z.object({
 });
 
 export const RosterJoinMatchRequestSchema = z.object({
-  displayName: z.string().trim().min(1).max(48),
+  displayName: z.string().trim().max(48).optional().default(''),
   studentId: RosterStudentIdSchema,
   teamId: z.enum(['A', 'B']).optional(),
 });

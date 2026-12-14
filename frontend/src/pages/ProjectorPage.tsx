@@ -45,6 +45,8 @@ import { ApiClientError, NimbusApiClient } from '../lib/api-client';
 import {
   buildJoinLink,
   formatMatchStatus,
+  formatScoringProfile,
+  formatTimerMode,
   getAvailableHostCommands,
 } from '../lib/match-rules';
 import type {
@@ -510,7 +512,15 @@ export function ProjectorPage() {
                   {selectedMatch.engine.gameType === 'LIVE_QUIZ'
                     ? 'NIMBUS Live Quiz Arena'
                     : 'NIMBUS Tug of War Arena'}{' '}
-                  · {selectedMatch.engine.mode === 'COMPETITION' ? 'Official Competition' : 'Custom Mode'}
+                  ·{' '}
+                  {formatTimerMode(
+                    selectedMatch.engine.timerMode ??
+                      (selectedMatch.engine.matchDeadlineAtMs ? 'WHOLE_QUIZ' : 'PER_QUESTION'),
+                  )}{' '}
+                  ·{' '}
+                  {formatScoringProfile(
+                    selectedMatch.engine.scoringProfile ?? 'OFFICIAL_PDF',
+                  )}
                 </p>
                 <h1 className="mt-1 font-display text-4xl font-black tracking-tight text-white sm:text-5xl">
                   {selectedMatch.engine.title}
@@ -526,10 +536,11 @@ export function ProjectorPage() {
                 </div>
 
                 {selectedMatch.engine.status === 'IN_PROGRESS' &&
-                  selectedMatch.engine.gameType === 'LIVE_QUIZ' &&
-                  roundDeadlineMs && (
+                  (roundDeadlineMs ?? selectedMatch.engine.matchDeadlineAtMs) && (
                     <ProjectorCountdownTimer
-                      deadlineAtMs={roundDeadlineMs}
+                      deadlineAtMs={
+                        (roundDeadlineMs ?? selectedMatch.engine.matchDeadlineAtMs) as number
+                      }
                       active={selectedMatch.engine.status === 'IN_PROGRESS'}
                       soundEnabled={soundEnabled}
                     />
@@ -550,7 +561,7 @@ export function ProjectorPage() {
                     size="lg"
                   />
                   <p className="mt-4 text-xs text-slate-400">
-                    Open on any phone browser · Name + 7-digit Student ID
+                    Open on any phone browser · Student ID check-in
                   </p>
                 </section>
 
@@ -659,7 +670,13 @@ export function ProjectorPage() {
                               Question {activeQuestion.questionIndex + 1} of{' '}
                               {selectedMatch.engine.questionCount}
                             </span>
-                            <span>{activeQuestion.basePoints} base pts + speed bonus</span>
+                            <span>
+                              {selectedMatch.engine.scoringProfile === 'ACCURACY_ONLY'
+                                ? `${activeQuestion.basePoints} pts`
+                                : selectedMatch.engine.scoringProfile === 'ACCURACY_NEGATIVE'
+                                  ? `${activeQuestion.basePoints} pts · negative marking`
+                                  : `${activeQuestion.basePoints} base pts + speed bonus`}
+                            </span>
                           </div>
                           <h2 className="mt-4 font-display text-3xl font-extrabold leading-snug text-white sm:text-4xl">
                             {activeQuestion.prompt}

@@ -14,9 +14,17 @@ import { GameRoom, GameRoomError } from './durable-objects/game-room';
 import { QuestionBank, QuestionBankError } from './durable-objects/question-bank';
 import type { WorkerEnv } from './env';
 import {
+  importStudents,
+  searchStudentsWithMeta,
+  setStudentActiveStatus,
+  updateStudentDetails,
+  type StudentRegistryEntry,
+} from './student-registry';
+import {
   AdminChangePasswordRequestSchema,
   AdminLoginRequestSchema,
   SafeIdSchema,
+  AuthorizedRosterEntrySchema,
 } from './protocol/http-schemas';
 
 export { GameCoordinator, GameRoom, QuestionBank };
@@ -123,7 +131,7 @@ function withCorsHeaders(response: Response, request: Request, env: WorkerEnv): 
   headers.set('Access-Control-Allow-Origin', allowedOrigin);
   headers.set('Access-Control-Allow-Credentials', 'true');
   headers.append('Vary', 'Origin');
-  headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, DELETE, OPTIONS');
+  headers.set('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   headers.set('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   headers.set('Access-Control-Max-Age', '600');
   return new Response(response.body, {
@@ -504,6 +512,126 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
         return jsonResponse({ matches });
       }
 
+      // Permanent campus student registry (D1; never stored in realtime Durable Objects).
+      if (path === '/api/admin/students') {
+        const adminId = await requireAdmin(request, env);
+        if (!env.STUDENT_REGISTRY) {
+          return errorResponse(
+            'STUDENT_REGISTRY_NOT_CONFIGURED',
+            'The permanent student registry is not provisioned in this environment yet.',
+            503,
+          );
+        }
+        if (request.method === 'GET') {
+          const query = url.searchParams.get('q') ?? '';
+          const branch = url.searchParams.get('branch') ?? '';
+          const section = url.searchParams.get('section') ?? '';
+          const rawStatus = url.searchParams.get('status') ?? 'all';
+          const status =
+            rawStatus === 'active' || rawStatus === 'inactive' ? rawStatus : 'all';
+          const meta = await searchStudentsWithMeta(env, {
+            query,
+            branch,
+            section,
+            status,
+            limit: 150,
+          });
+          return jsonResponse(meta);
+        }
+        if (request.method === 'POST') {
+          const body = await parseBoundedJsonBody(request, MAX_ADMIN_HTTP_BODY_BYTES);
+          if (!body || typeof body !== 'object' || !Array.isArray((body as { entries?: unknown }).entries)) {
+            return errorResponse('INVALID_STUDENT_IMPORT', 'Expected an entries array.', 400);
+          }
+          const rawEntries = (body as { entries: unknown[] }).entries;
+          if (rawEntries.length < 1 || rawEntries.length > 1000) {
+            return errorResponse('INVALID_STUDENT_IMPORT', 'Import must contain between 1 and 1000 rows.', 400);
+          }
+          const parsedEntries = rawEntries.map((entry) => AuthorizedRosterEntrySchema.safeParse(entry));
+          const invalidIndex = parsedEntries.findIndex((entry) => !entry.success);
+          if (invalidIndex >= 0) {
+            const issue = parsedEntries[invalidIndex];
+            return errorResponse('INVALID_STUDENT_IMPORT', `Invalid student row ${invalidIndex + 1}: ${issue.success ? '' : issue.error.issues[0]?.message ?? 'Invalid row'}`, 400);
+          }
+          const entries = parsedEntries.map((entry) => (entry as { success: true; data: StudentRegistryEntry }).data);
+          try {
+            const result = await importStudents(env, adminId, entries);
+            return jsonResponse({ result }, 201);
+          } catch (err) {
+            const message = err instanceof Error ? err.message : '';
+            if (message.startsWith('INVALID_STUDENT_') || message.startsWith('DUPLICATE_STUDENT_ID:') || message === 'STUDENT_IMPORT_SIZE_INVALID') {
+              return errorResponse('INVALID_STUDENT_IMPORT', message, 400);
+            }
+            throw err;
+          }
+        }
+      }
+
+      const studentStatusRoute = /^\/api\/admin\/students\/([^/]+)$/.exec(path);
+      if (studentStatusRoute && request.method === 'PUT') {
+        await requireAdmin(request, env);
+        if (!env.STUDENT_REGISTRY) return errorResponse('STUDENT_REGISTRY_NOT_CONFIGURED', 'The permanent student registry is not provisioned in this environment yet.', 503);
+        const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+        if (!body || typeof body !== 'object' || Array.isArray(body)) return errorResponse('VALIDATION_ERROR', 'Student details object is required.', 400);
+        const input = body as Record<string, unknown>;
+        const editableFields = new Set(['fullName', 'rollNumber', 'branch', 'section']);
+        if (Object.keys(input).some((key) => !editableFields.has(key))) {
+          return errorResponse('VALIDATION_ERROR', 'Only full name, roll number, branch, and section can be edited. Student ID and status are immutable here.', 400);
+        }
+        if (typeof input.fullName !== 'string') return errorResponse('VALIDATION_ERROR', 'Full name is required.', 400);
+        for (const field of ['rollNumber', 'branch', 'section'] as const) {
+          if (field in input && typeof input[field] !== 'string') {
+            return errorResponse('VALIDATION_ERROR', `${field} must be a string.`, 400);
+          }
+        }
+        try {
+          const student = await updateStudentDetails(env, decodeURIComponent(studentStatusRoute[1]), {
+            fullName: input.fullName,
+            ...(typeof input.rollNumber === 'string' ? { rollNumber: input.rollNumber } : {}),
+            ...(typeof input.branch === 'string' ? { branch: input.branch } : {}),
+            ...(typeof input.section === 'string' ? { section: input.section } : {}),
+          });
+          if (!student) return errorResponse('NOT_FOUND', 'Student record not found.', 404);
+          return jsonResponse({ student });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : '';
+          if (message.startsWith('INVALID_STUDENT_')) return errorResponse('VALIDATION_ERROR', message, 400);
+          throw err;
+        }
+      }
+
+      if (studentStatusRoute && request.method === 'PATCH') {
+        await requireAdmin(request, env);
+        if (!env.STUDENT_REGISTRY) {
+          return errorResponse(
+            'STUDENT_REGISTRY_NOT_CONFIGURED',
+            'The permanent student registry is not provisioned in this environment yet.',
+            503,
+          );
+        }
+        const body = await parseBoundedJsonBody(request, MAX_PUBLIC_HTTP_BODY_BYTES);
+        const isActive =
+          body && typeof body === 'object' && typeof (body as { isActive?: unknown }).isActive === 'boolean'
+            ? (body as { isActive: boolean }).isActive
+            : null;
+        if (isActive === null) {
+          return errorResponse('VALIDATION_ERROR', 'Boolean isActive is required.', 400);
+        }
+        try {
+          const updated = await setStudentActiveStatus(env, decodeURIComponent(studentStatusRoute[1]), isActive);
+          if (!updated) {
+            return errorResponse('NOT_FOUND', 'Student record not found.', 404);
+          }
+          return jsonResponse({ student: updated });
+        } catch (err) {
+          const message = err instanceof Error ? err.message : '';
+          if (message.startsWith('INVALID_STUDENT_ID:')) {
+            return errorResponse('INVALID_STUDENT_ID_FORMAT', 'Invalid Student ID format.', 400);
+          }
+          throw err;
+        }
+      }
+
       // Question Bank routes (Admin only): /api/question-packs and /api/question-packs/:packId
       if (path === '/api/question-packs') {
         const adminId = await requireAdmin(request, env);
@@ -638,6 +766,73 @@ async function handleHttpOrWsRoute(request: Request, env: WorkerEnv): Promise<Re
           }
           const snapshot = await getRoomStub(env, matchId).getEngineSnapshot();
           return jsonResponse({ registry: registered, engine: snapshot });
+        }
+
+        // Admin safe match deletion: DELETE /api/matches/:matchId
+        if (request.method === 'DELETE' && subPath === '') {
+          await requireAdmin(request, env);
+          const deleted = await coordinator.deleteMatch(matchId);
+          return jsonResponse(deleted);
+        }
+
+        // Admin participant management view: GET /api/matches/:matchId/participants
+        if (request.method === 'GET' && subPath === 'participants') {
+          await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) {
+            return errorResponse('NOT_FOUND', 'Match not found', 404);
+          }
+          const room = getRoomStub(env, matchId);
+          const [data, engine] = await Promise.all([room.getAdminParticipants(), room.getEngineSnapshot()]);
+          return jsonResponse({
+            matchId,
+            gameType: engine.gameType,
+            status: engine.status,
+            maxParticipants: engine.maxParticipants ?? 200,
+            summary: {
+              total: data.summary.total,
+              connected: data.summary.connected,
+              disconnected: data.summary.disconnected,
+              revoked: data.summary.revoked,
+              teamACount: data.summary.teamA,
+              teamBCount: data.summary.teamB,
+              rejectedAttempts: data.rejectedAttempts.length,
+            },
+            participants: data.participants.map((participant) => ({
+              participantId: participant.participantId,
+              studentId: participant.studentId,
+              displayName: participant.displayName,
+              rollNumber: participant.rollNumber,
+              branch: participant.branch,
+              section: participant.section,
+              teamId: participant.teamId,
+              joinedAtMs: participant.joinedAtMs,
+              scoreMilli: participant.scoreMilli ?? 0,
+              totalAnswerTimeMs: participant.totalAnswerTimeMs ?? 0,
+              correctCount: participant.correctCount ?? 0,
+              wrongCount: participant.wrongCount ?? 0,
+              unansweredCount: participant.unansweredCount ?? 0,
+              tabSwitchCount: participant.visibilityChangeCount,
+              connectionStatus: participant.revoked ? 'REVOKED' : participant.connected ? 'CONNECTED' : 'DISCONNECTED',
+              removed: participant.removed,
+              lastSeenAtMs: participant.disconnectedAtMs,
+            })),
+            // Keep the established admin API field while exposing the clearer alias.
+            rejectedAttempts: data.rejectedAttempts,
+            rejectedJoinAttempts: data.rejectedAttempts,
+          });
+        }
+
+        const participantRemovalRoute = /^participants\/([^/]+)\/(remove|restore)$/.exec(subPath);
+        if (participantRemovalRoute && request.method === 'POST') {
+          const adminId = await requireAdmin(request, env);
+          const registered = await coordinator.getMatchStatus(matchId);
+          if (!registered) return errorResponse('NOT_FOUND', 'Match not found', 404);
+          const participantId = decodeURIComponent(participantRemovalRoute[1]);
+          const result = participantRemovalRoute[2] === 'remove'
+            ? await getRoomStub(env, matchId).removeWaitingRoomParticipant({ adminId, participantId })
+            : await getRoomStub(env, matchId).restoreWaitingRoomParticipant({ adminId, participantId });
+          return jsonResponse(result);
         }
 
         // Admin host session bootstrap: POST /api/matches/:matchId/host-session

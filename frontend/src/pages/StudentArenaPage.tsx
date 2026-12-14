@@ -620,22 +620,18 @@ export function StudentArenaPage() {
     const cleanMatchId = matchId.trim();
     const cleanName = displayName.trim();
 
+    const cleanStudentId = studentId.trim().toUpperCase();
     if (!/^[a-zA-Z0-9_-]{4,64}$/.test(cleanMatchId)) {
       setError('Enter a valid match code (4–64 letters, numbers, hyphens, or underscores).');
       return;
     }
-    if (!cleanName) {
+    if (!previewMatch?.rosterVerificationRequired && !cleanName) {
       setError('Enter your display name.');
       return;
     }
-    const expectsRosterFormat = previewMatch?.rosterVerificationRequired
-      ? /^(\d{7}|[A-Za-z]\d{6})$/
-      : /^\d{7}$/;
-    if (!expectsRosterFormat.test(studentId.trim())) {
+    if (!/^(?:\d{7}|[ONSR]\d{6})$/.test(cleanStudentId)) {
       setError(
-        previewMatch?.rosterVerificationRequired
-          ? 'Enter your 7-character Student ID (e.g., O220321 or 2100001), not your class Roll Number.'
-          : 'Student ID must be exactly 7 numeric digits.',
+        'Enter your 7-character Student ID (7 digits like 2300101, or O/N/S/R + 6 digits like O210123) — not your class Roll Number.',
       );
       return;
     }
@@ -644,13 +640,8 @@ export function StudentArenaPage() {
     try {
       const status = await api.publicMatchStatus(cleanMatchId);
       setPreviewMatch(status);
-      if (!status.rosterVerificationRequired && !/^\d{7}$/.test(studentId.trim())) {
-        throw new Error('Student ID must be exactly 7 numeric digits for this match.');
-      }
-      if (status.rosterVerificationRequired && !/^(\d{7}|[A-Za-z]\d{6})$/.test(studentId.trim())) {
-        throw new Error(
-          'Authorized roster requires a 7-character Student ID (e.g., O220321 or 2100001), not a Roll Number.',
-        );
+      if (!status.rosterVerificationRequired && !cleanName) {
+        throw new Error('Enter your display name to join this match.');
       }
       setMatchTitle(status.title);
       setGameType(status.gameType);
@@ -686,16 +677,19 @@ export function StudentArenaPage() {
         cleanMatchId,
         {
           displayName: cleanName,
-          studentId: studentId.trim().toUpperCase(),
+          studentId: cleanStudentId,
           ...(status.gameType === 'TUG_OF_WAR' ? { teamId } : {}),
         },
         Boolean(status.rosterVerificationRequired),
       );
 
+      const resolvedDisplayName = response.displayName?.trim() || cleanName || cleanStudentId;
+      setDisplayName(resolvedDisplayName);
+
       saveStudentSession({
         matchId: response.matchId,
         participantId: response.participantId,
-        displayName: cleanName,
+        displayName: resolvedDisplayName,
         teamId: response.teamId,
         reconnectToken: response.reconnectToken,
         reconnectTokenExpiresAtMs: response.reconnectTokenExpiresAtMs,
@@ -847,7 +841,7 @@ export function StudentArenaPage() {
             displayName={displayName}
             onDisplayNameChange={setDisplayName}
             studentId={studentId}
-            onStudentIdChange={setStudentId}
+            onStudentIdChange={(value) => setStudentId(value.toUpperCase())}
             teamId={teamId}
             onTeamIdChange={(nextTeam) => {
               setTeamId(nextTeam);
@@ -1085,9 +1079,17 @@ export function StudentArenaPage() {
                     {/* Isolated Memoized Countdown Bar & Badge (no full-page 5Hz re-renders) */}
                     <StudentQuestionTimerHeader
                       questionLabel={`Question ${gameType === 'TUG_OF_WAR' ? tugStep : question.questionIndex + 1}`}
-                      pointsSummary={`${question.basePoints} base pts${
-                        gameType === 'LIVE_QUIZ' && gameMode === 'COMPETITION' ? ' + speed bonus' : ''
-                      }`}
+                      pointsSummary={
+                        previewMatch?.scoringProfile === 'ACCURACY_ONLY'
+                          ? `${question.basePoints} pts`
+                          : previewMatch?.scoringProfile === 'ACCURACY_NEGATIVE'
+                            ? `${question.basePoints} pts · negative marking`
+                            : previewMatch?.scoringProfile === 'ACCURACY_PLUS_SPEED' ||
+                                previewMatch?.scoringProfile === 'OFFICIAL_PDF' ||
+                                (gameType === 'LIVE_QUIZ' && gameMode === 'COMPETITION')
+                              ? `${question.basePoints} base pts + speed bonus`
+                              : `${question.basePoints} base pts`
+                      }
                       deadlineAtMs={deadlineAtMs}
                       roundDurationSec={roundDurationSec}
                       active={matchStatus === 'IN_PROGRESS' && deadlineAtMs !== null}

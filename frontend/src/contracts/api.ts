@@ -9,13 +9,16 @@ import type { ServerReconnectSnapshot } from './ws';
 export const SafeIdSchema = z.string().regex(/^[a-zA-Z0-9_-]{4,64}$/);
 export const StudentIdSchema = z
   .string()
-  .regex(/^\d{7}$/, 'Student ID must be exactly 7 numeric digits');
+  .trim()
+  .toUpperCase()
+  .regex(/^(?:\d{7}|[ONSR]\d{6})$/, 'Student ID must be 7 digits or O/N/S/R followed by 6 digits');
 export const RosterStudentIdSchema = z
   .string()
   .trim()
+  .toUpperCase()
   .regex(
-    /^(\d{7}|[A-Za-z]\d{6})$/,
-    'Student ID must be 7 numeric digits or an authorized 7-character campus ID (e.g., O220321)',
+    /^(?:\d{7}|[ONSR]\d{6})$/,
+    'Student ID must be 7 digits or O/N/S/R followed by 6 digits',
   );
 
 export const AuthorizedRosterEntrySchema = z.object({
@@ -152,6 +155,8 @@ export const CreateMatchRequestSchema = z.object({
       maxParticipants: z.number().int().min(1).max(2_000).optional(),
       questionDistributionMode: z.enum(['SHARED_SET', 'UNIQUE_PER_PLAYER']).optional(),
       requireRosterVerification: z.boolean().optional(),
+      usePermanentStudentRegistry: z.boolean().optional(),
+      jumbleQuestions: z.boolean().optional(),
       authorizedRoster: z.array(AuthorizedRosterEntrySchema).max(1_000).optional(),
       customConfig: z
         .object({
@@ -174,6 +179,13 @@ export const JoinMatchRequestSchema = z.object({
   teamId: z.enum(['A', 'B']).optional(),
 });
 export type JoinMatchRequest = z.infer<typeof JoinMatchRequestSchema>;
+
+export const RosterJoinMatchRequestSchema = z.object({
+  displayName: z.string().trim().max(48).optional().default(''),
+  studentId: RosterStudentIdSchema,
+  teamId: z.enum(['A', 'B']).optional(),
+});
+export type RosterJoinMatchRequest = z.infer<typeof RosterJoinMatchRequestSchema>;
 
 export const ReconnectHttpRequestSchema = z.object({
   reconnectToken: z.string().min(16).max(256),
@@ -283,6 +295,11 @@ export interface PublicMatchStatusResponse {
   readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
   readonly uniqueAllocationSummary?: UniqueAllocationSummary;
   readonly rosterVerificationRequired?: boolean;
+  readonly usePermanentStudentRegistry?: boolean;
+  readonly jumbleQuestions?: boolean;
+  readonly timerMode?: 'PER_QUESTION' | 'WHOLE_QUIZ';
+  readonly scoringProfile?: ScoringProfile;
+  readonly maxParticipants?: number;
   readonly resultsPublished: boolean;
   readonly resultRevealPolicy: ResultRevealPolicy;
   /** Optional server-advertised Custom Mode flags (populated only when returned by Worker). */
@@ -291,6 +308,8 @@ export interface PublicMatchStatusResponse {
     readonly allowAnswerChange?: boolean;
     readonly allowCustomNavigation?: boolean;
     readonly wholeQuizTimerSec?: number | null;
+    readonly scoringProfile?: ScoringProfile;
+    readonly negativeMarkingMilli?: number;
   };
 }
 
@@ -307,6 +326,7 @@ export interface CoordinatorMatchSummary {
 export interface JoinMatchResponse {
   readonly matchId: string;
   readonly participantId: string;
+  readonly displayName?: string;
   readonly sessionId: string;
   readonly teamId: 'A' | 'B' | null;
   readonly sessionToken: string;
@@ -370,6 +390,11 @@ export interface EngineSnapshotView {
   readonly questionDistributionMode?: 'SHARED_SET' | 'UNIQUE_PER_PLAYER';
   readonly uniqueAllocationSummary?: UniqueAllocationSummary;
   readonly rosterVerificationRequired?: boolean;
+  readonly usePermanentStudentRegistry?: boolean;
+  readonly jumbleQuestions?: boolean;
+  readonly timerMode?: 'PER_QUESTION' | 'WHOLE_QUIZ';
+  readonly scoringProfile?: ScoringProfile;
+  readonly maxParticipants?: number;
   readonly interruptedReason: string | null;
   readonly matchDeadlineAtMs?: number | null;
   readonly matchRemainingMsOnPause?: number | null;
@@ -433,7 +458,83 @@ export interface AdminMatchResultsResponse {
     readonly prompt: string;
     readonly timeLimitSec: number;
     readonly basePoints: number;
+    readonly answeredCount?: number;
+    readonly correctCount?: number;
+    readonly wrongCount?: number;
+    readonly avgDurationMs?: number | null;
   }[];
+}
+
+export interface AdminParticipantView {
+  readonly participantId: string;
+  readonly studentId: string;
+  readonly displayName: string;
+  readonly rollNumber: string | null;
+  readonly branch: string | null;
+  readonly section: string | null;
+  readonly teamId: 'A' | 'B' | null;
+  readonly joinedAtMs: number;
+  readonly scoreMilli: number;
+  readonly totalAnswerTimeMs: number;
+  readonly correctCount: number;
+  readonly wrongCount: number;
+  readonly unansweredCount: number;
+  readonly tabSwitchCount: number;
+  readonly connectionStatus: 'CONNECTED' | 'DISCONNECTED' | 'REVOKED';
+  readonly removed: boolean;
+  readonly lastSeenAtMs: number | null;
+}
+
+export interface RejectedJoinAttemptView {
+  readonly attemptId: number;
+  readonly studentId: string | null;
+  readonly displayName: string | null;
+  readonly reasonCode: string;
+  readonly message: string;
+  readonly attemptedAtMs: number;
+}
+
+export interface AdminParticipantsResponse {
+  readonly matchId: string;
+  readonly gameType: GameType;
+  readonly status: MatchStatus;
+  readonly maxParticipants: number;
+  readonly summary: {
+    readonly total: number;
+    readonly connected: number;
+    readonly disconnected: number;
+    readonly revoked: number;
+    readonly teamACount: number;
+    readonly teamBCount: number;
+    readonly rejectedAttempts: number;
+  };
+  readonly participants: readonly AdminParticipantView[];
+  readonly rejectedJoinAttempts: readonly RejectedJoinAttemptView[];
+}
+
+export interface DeleteMatchResponse {
+  readonly deleted: boolean;
+  readonly matchId: string;
+  readonly previousStatus: MatchStatus;
+}
+
+export interface StudentRegistryRecord {
+  readonly studentId: string;
+  readonly fullName: string;
+  readonly rollNumber?: string;
+  readonly branch?: string;
+  readonly section?: string;
+  readonly isActive: boolean;
+  readonly createdAtMs: number;
+  readonly updatedAtMs: number;
+}
+
+export interface StudentSearchResponse {
+  readonly students: readonly StudentRegistryRecord[];
+  readonly total?: number;
+  readonly activeTotal?: number;
+  readonly branches?: readonly string[];
+  readonly sections?: readonly string[];
 }
 
 export interface ParticipantReviewItem {
